@@ -1,5 +1,3 @@
-[![demo](https://private-user-images.githubusercontent.com/1433121/715084860-5128cd6c-eb49-4096-a422-6e60d18cca54.gif?jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbSIsImtleSI6ImtleTUiLCJleHAiOjE3OTUzNDk1MzUsIm5iZiI6MTc5NTM0OTIzNSwicGF0aCI6Ii8xNDMzMTIxLzcxNTA4NDg2MC01MTI4Y2Q2Yy1lYjQ5LTQwOTYtYTQyMi02ZTYwZDE4Y2NhNTQuZ2lmP1gtQW16LUFsZ29yaXRobT1BV1M0LUhNQUMtU0hBMjU2JlgtQW16LUNyZWRlbnRpYWw9QUtJQVZDT0RZTFNBNTNQUUs0WkElMkYyMDI2MTEyMiUyRnVzLWVhc3QtMSUyRnMzJTJGYXdzNF9yZXF1ZXN0JlgtQW16LURhdGU9MjAyNjExMjJUMTIwNzE1WiZYLUFtei1FeHBpcmVzPTMwMCZYLUFtei1TaWduYXR1cmU9M2MzNmIzNDgyNzNkMTdjMDkxZTg5YjA3NzRkNDU0M2ZmMzNhYjQyOTE1MWY1OGNlMmJiNTM2NDRhOTk0M2VkNSZYLUFtei1TaWduZWRIZWFkZXJzPWhvc3QmcmVzcG9uc2UtY29udGVudC10eXBlPWltYWdlJTJGZ2lmIn0._zK1Vy_ZeElmU5PKtOmKX4JHQPg09GMS5_VPxDaZ4c0)](https://asciinema.org/a/GRchItxf7PiKr16w)
-
 # nth
 
 > I've asked you for the n-th time!
@@ -7,6 +5,8 @@
 I wanted to tweak my coding harness more than I could, so I product engineered it myself.
 
 Whenever I did not know what to do, I copied [opencode](https://github.com/anomalyco/opencode). So all props to them.
+
+Checkout a demo [![here](https://asciinema.org/a/GRchItxf7PiKr16w.svg)](https://asciinema.org/a/GRchItxf7PiKr16w)
 
 # Install
 
