@@ -6,7 +6,7 @@ I wanted to tweak my coding harness more than I could, so I product engineered i
 
 Whenever I did not know what to do, I copied [opencode](https://github.com/anomalyco/opencode). So all props to them.
 
-Checkout a demo [![here](https://asciinema.org/a/GRchItxf7PiKr16w.svg)](https://asciinema.org/a/GRchItxf7PiKr16w)
+Checkout a demo: [![asciicast](https://asciinema.org/a/GRchItxf7PiKr16w.svg)](https://asciinema.org/a/GRchItxf7PiKr16w)
 
 # Install
 
