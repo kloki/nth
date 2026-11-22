@@ -1,3 +1,5 @@
+[![asciicast](https://asciinema.org/a/GRchItxf7PiKr16w.svg)](https://asciinema.org/a/GRchItxf7PiKr16w)
+
 # nth
 
 > I've asked you for the n-th time!
