@@ -37,9 +37,9 @@ fn the_kept_part_is_the_newest_that_fits() {
         user("new"),
         answer("b"),
     ];
-    // "[User]: new" and "[Assistant]: b" fit 5 tokens; the older turn
-    // does not.
-    let split = split(&messages, 5, false).expect("a conversation");
+    // "[User]: new" and "[Assistant]: b", joined, fit 6 tokens; the older
+    // turn does not.
+    let split = split(&messages, 6, false).expect("a conversation");
     assert_eq!(split.older, 3);
     assert_eq!(split.recent, "[User]: new\n\n[Assistant]: b");
 }
@@ -75,7 +75,7 @@ fn a_single_message_is_summarized_whole_unless_an_earlier_checkpoint_kept_text()
 }
 
 #[test]
-fn a_huge_tool_result_is_kept_cut_and_with_its_call() {
+fn the_kept_part_starts_at_any_message_in_budget() {
     // One turn: the prompt, a huge tool exchange, then more calls.
     let messages = vec![
         user("go"),
@@ -84,20 +84,25 @@ fn a_huge_tool_result_is_kept_cut_and_with_its_call() {
         calls("grep"),
         result("found"),
     ];
+    // The tail goes out as text, so it may start on a result rather than
+    // step back to its call past the budget.
     let split = split(&messages, 10, false).expect("a conversation");
-    assert_eq!(split.older, 3, "starts at the call, never on a result");
+    assert_eq!(split.older, 4);
+    assert_eq!(split.recent, "[Tool result]: found");
+    let split = super::split(&messages, 13, false).expect("a conversation");
+    assert_eq!(split.older, 3);
     assert_eq!(
         split.recent,
         "[Assistant tool call]: grep {}\n\n[Tool result]: found"
     );
 
-    // With room for the cut result but not for everything, the read
-    // call that made it comes along: the grep exchange, the cut result
-    // and the call are 5 + 7 + 319 + 7 tokens.
-    let split = super::split(&messages, 335, false).expect("a conversation");
+    // The cut result fits, and with its read call, 1,363 chars joined.
+    let split = super::split(&messages, 340, false).expect("a conversation");
     assert_eq!(split.older, 1);
     assert!(split.recent.contains("[truncated]"), "{}", split.recent);
     assert!(split.recent.len() < 1_400, "the result is cut");
+    let split = super::split(&messages, 339, false).expect("a conversation");
+    assert_eq!(split.older, 2, "the call no longer fits");
 }
 
 #[test]
@@ -110,15 +115,21 @@ fn exchanges_start_at_each_user_message_after_the_kept_text() {
         user("two"),
         answer("done"),
     ];
+    let whole = |exchanges: Vec<Exchange>| {
+        exchanges
+            .iter()
+            .map(|exchange| exchange.at(Level::Whole).to_string())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        exchanges("[User]: before", &messages),
+        whole(exchanges("[User]: before", &messages)),
         [
             "[User]: before",
             "[User]: one\n[Assistant tool call]: read {}\n[Tool result]: r",
             "[User]: two\n[Assistant]: done",
         ]
     );
-    assert_eq!(exchanges("", &messages[..1]), Vec::<String>::new());
+    assert_eq!(whole(exchanges("", &messages[..1])), Vec::<String>::new());
 }
 
 fn read_an_image() -> Message {
@@ -140,7 +151,7 @@ fn read_an_image() -> Message {
 #[test]
 fn an_image_is_a_line_in_the_transcript() {
     assert_eq!(
-        entry(&read_an_image()),
+        entry(&read_an_image(), Level::Whole),
         Some(format!(
             "[Tool result]: Image read: shot.png, 1920×1080 png\n[Read image/png: /images/ab.png]\n{IMAGE_REMOVED}"
         ))
@@ -170,11 +181,11 @@ fn transcript_lines_name_who_spoke_and_cut_tool_results() {
         }],
     });
     assert_eq!(
-        entry(&reply).as_deref(),
+        entry(&reply, Level::Whole).as_deref(),
         Some("[Assistant]: reading\n[Assistant tool call]: read {\"filePath\":\"a.rs\"}"),
         "reasoning is left out"
     );
-    let cut = entry(&result(&long)).expect("a line");
+    let cut = entry(&result(&long), Level::Whole).expect("a line");
     assert_eq!(
         cut,
         format!("[Tool result]: {}\n[truncated]", "x".repeat(1_250))
@@ -193,18 +204,21 @@ fn transcript_lines_name_who_spoke_and_cut_tool_results() {
         is_error: false,
     };
     assert_eq!(
-        entry(&shown),
+        entry(&shown, Level::Whole),
         Some(format!(
             "[Tool result]: Image read\n[Read image/png: /images/ab.png]\n{IMAGE_REMOVED}"
         )),
         "the image is named, and gone once it is text"
     );
-    assert_eq!(entry(&Message::System("p".into())), None);
+    assert_eq!(entry(&Message::System("p".into()), Level::Whole), None);
     assert_eq!(
-        entry(&Message::Compaction {
-            summary: "s".into(),
-            recent: String::new()
-        }),
+        entry(
+            &Message::Compaction {
+                summary: "s".into(),
+                recent: String::new()
+            },
+            Level::Whole
+        ),
         None
     );
 }
@@ -223,30 +237,109 @@ fn the_summary_request_folds_in_an_earlier_summary_and_notes_omissions() {
     assert!(update.ends_with("[1 older exchange omitted]\n\n[User]: b"));
 }
 
-#[test]
-fn shrinking_drops_the_oldest_exchanges_but_keeps_the_newest() {
-    let exchanges: Vec<String> = (0..4)
-        .map(|n| format!("[User]: {}", "x".repeat(400 * (n + 1))))
+/// Three exchanges of a question, a call with long arguments and a long
+/// result.
+fn three_exchanges() -> Vec<Exchange> {
+    let messages: Vec<Message> = ["one", "two", "three"]
+        .into_iter()
+        .flat_map(|question| {
+            [
+                user(&format!("{question} {}", "q".repeat(3_000))),
+                Message::Assistant(AssistantMessage {
+                    tool_calls: vec![ToolCall {
+                        id: "1".into(),
+                        name: "write".into(),
+                        arguments: "a".repeat(3_000),
+                    }],
+                    ..AssistantMessage::default()
+                }),
+                result(&"r".repeat(1_000)),
+            ]
+        })
         .collect();
-    let full = text_tokens(&summary_request(None, &exchanges, 0));
-    let without_first = text_tokens(&summary_request(None, &exchanges[1..], 1));
+    exchanges("", &messages)
+}
 
-    assert_eq!(
-        shrink(None, &exchanges, 0, full),
-        Some(1),
-        "at least one goes"
+#[test]
+fn an_exchange_shortens_level_by_level() {
+    let exchanges = three_exchanges();
+    let oldest = &exchanges[0];
+    assert!(oldest.at(Level::Whole).contains(&"r".repeat(1_000)));
+    let results_omitted = oldest.at(Level::ResultsOmitted);
+    assert!(results_omitted.contains("[Tool result omitted]"));
+    assert!(
+        results_omitted.contains(&"q".repeat(3_000)),
+        "the question whole"
     );
-    assert_eq!(shrink(None, &exchanges, 0, without_first - 1), Some(2));
-    assert_eq!(
-        shrink(None, &exchanges, 0, 1),
+    assert!(
+        results_omitted.contains("[… 1000 characters omitted …]"),
+        "the arguments clipped"
+    );
+    let user_only = oldest.at(Level::UserOnly);
+    assert!(user_only.starts_with("[User]: one "));
+    assert!(
+        user_only.contains("[… 1004 characters omitted …]"),
+        "{user_only}"
+    );
+    assert!(!user_only.contains("tool"), "{user_only}");
+    assert_eq!(oldest.at(Level::Omitted), "");
+}
+
+#[test]
+fn shortening_reaches_every_exchange_before_it_leaves_one_out() {
+    let exchanges = three_exchanges();
+    let whole = text_tokens(&summary_request(
         None,
-        "the newest never goes"
-    );
+        &exchanges
+            .iter()
+            .map(|exchange| exchange.at(Level::Whole))
+            .collect::<Vec<_>>(),
+        0,
+    ));
     assert_eq!(
-        shrink(None, &exchanges, 3, u64::MAX),
-        None,
-        "nothing left to drop"
+        shorten(None, &exchanges, whole),
+        Some(summary_request(
+            None,
+            &exchanges
+                .iter()
+                .map(|exchange| exchange.at(Level::Whole))
+                .collect::<Vec<_>>(),
+            0
+        )),
+        "nothing shortened when it all fits"
     );
+
+    // Just under the whole: the oldest loses its result and arguments.
+    let slightly = shorten(None, &exchanges, whole - 10).expect("fits");
+    assert!(text_tokens(&slightly) <= whole - 10);
+    assert_eq!(slightly.matches("[Tool result omitted]").count(), 1);
+    assert!(!slightly.contains("older exchange"), "nothing left out");
+
+    // Too small for three whole questions: every exchange is down to what
+    // the user wrote, clipped, before the oldest goes.
+    let all_user_only: u64 = text_tokens(&summary_request(
+        None,
+        &exchanges
+            .iter()
+            .map(|exchange| exchange.at(Level::UserOnly))
+            .collect::<Vec<_>>(),
+        0,
+    ));
+    let tight = shorten(None, &exchanges, all_user_only + 20).expect("fits");
+    assert!(tight.contains("[User]: one"), "{tight}");
+    assert!(!tight.contains("tool call"), "{tight}");
+    assert!(!tight.contains("older exchange"), "{tight}");
+
+    // Smaller still: the oldest go, the newest stays, and the note says so.
+    let newest = text_tokens(&summary_request(
+        None,
+        &[exchanges[2].at(Level::UserOnly)],
+        exchanges.len(),
+    ));
+    let dropped = shorten(None, &exchanges, newest + 5).expect("fits");
+    assert!(dropped.contains("[2 older exchanges omitted]"), "{dropped}");
+    assert!(dropped.contains("[User]: three"));
+    assert_eq!(shorten(None, &exchanges, 10), None, "the newest never goes");
 }
 
 #[test]
@@ -273,4 +366,67 @@ fn the_summary_prompt_keeps_the_sections_the_plan_promises() {
     ] {
         assert!(SUMMARY_PROMPT.contains(heading), "{heading} is missing");
     }
+}
+
+/// A small seeded xorshift, so the property tests need no dependency and
+/// fail the same way on every run.
+struct Seeded(u64);
+
+impl Seeded {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % bound
+    }
+}
+
+#[test]
+fn the_kept_tail_never_exceeds_its_budget() {
+    let mut random = Seeded(0x9e37_79b9_7f4a_7c15);
+    for case in 0..5_000 {
+        let count = 1 + random.below(12);
+        let messages: Vec<Message> = (0..count)
+            .map(|_| {
+                let text = "x".repeat(random.below(600) as usize);
+                match random.below(4) {
+                    0 => user(&text),
+                    1 => answer(&text),
+                    2 => calls(&text),
+                    _ => result(&text),
+                }
+            })
+            .collect();
+        let keep = random.below(400);
+        let previous_recent = random.below(2) == 0;
+        let Some(split) = split(&messages, keep, previous_recent) else {
+            continue;
+        };
+        assert!(
+            text_tokens(&split.recent) <= keep,
+            "case {case}: {} tokens kept for a budget of {keep}",
+            text_tokens(&split.recent)
+        );
+        let kept: Vec<String> = messages[split.older..]
+            .iter()
+            .filter_map(|message| entry(message, Level::Whole))
+            .collect();
+        assert_eq!(
+            split.recent,
+            kept.join("\n\n"),
+            "case {case}: the kept text is the messages from `older` on"
+        );
+    }
+}
+
+#[test]
+fn a_newest_message_over_the_budget_is_summarized_with_the_rest() {
+    let messages = vec![user("old"), answer(&"x".repeat(400))];
+    assert_eq!(
+        split(&messages, 50, false),
+        Some(Split {
+            older: 2,
+            recent: String::new()
+        })
+    );
 }

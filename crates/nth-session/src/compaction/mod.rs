@@ -9,17 +9,23 @@
 //! The policy — [`Compaction`](nth_protocol::Compaction) and its defaults —
 //! lives in nth-protocol, so anything carrying a conversation can carry it;
 //! this module holds the split between summarized and kept messages, the
-//! transcript both are written as, and the summary request; running one is
+//! transcript both are written as, and the summary request, which
+//! `transcript` shortens when it is refused as too long; running one is
 //! `Turn::compact`, in `turn`.
 
 #[cfg(test)]
 mod e2e;
 #[cfg(test)]
 mod tests;
+mod transcript;
 mod turn;
 mod view;
 
+use std::borrow::Cow;
+
 use nth_protocol::{IMAGE_REMOVED, Message};
+pub(crate) use transcript::{Exchange, exchanges, shorten, whole};
+use transcript::{Level, clip};
 pub(crate) use view::effective;
 
 /// Where the last compaction marker in `messages` is, if any: requests
@@ -40,8 +46,12 @@ pub const UPDATE_PROMPT: &str = include_str!("../prompts/compaction/update.md");
 const TOOL_RESULT_MAX_CHARS: usize = 1_250;
 
 /// After each "too long" refusal of a summary request, the next one aims
-/// at this share of the first refused request's size, as opencode's do.
-pub(crate) const SHRINK_STEPS: [f64; 3] = [0.7, 0.5, 0.35];
+/// at this share of the first refused request's size, each shortening the
+/// transcript again from the whole, as opencode's do.
+pub(crate) const SHRINK_STEPS: [f64; 4] = [0.85, 0.7, 0.5, 0.35];
+
+/// What the kept tail and the summary transcript put between entries.
+const SEPARATOR: &str = "\n\n";
 
 /// The messages since the last checkpoint, cut in two: `messages[..older]`
 /// is summarized, and the rest is kept verbatim as `recent` text.
@@ -56,39 +66,35 @@ struct Entry {
     /// Its index in the messages split.
     at: usize,
     text: String,
-    /// Whether the kept part may start here: a user message, or an
-    /// assistant reply, whose tool results all follow it.
+    /// Whether the kept part may start here when everything fits: a user
+    /// message or an assistant reply.
     boundary: bool,
-    user: bool,
 }
 
 /// Splits `messages`, those since the last checkpoint, as opencode's
-/// `recentStart` does: the newest entries whose transcript text fits
-/// `preserve` tokens are kept (always at least the newest), starting at a
-/// user message or an assistant reply so a call stays with its results.
-/// When everything fits, only the latest exchange is kept, so there is
-/// something to summarize; when there is a single one, all of it is
-/// summarized — unless the previous checkpoint kept `previous_recent` text,
-/// which then is what gets summarized while everything since stays.
+/// `recentStart` does: the newest entries whose transcript text, joined,
+/// fits `preserve` tokens are kept, starting at any message, since the
+/// kept part goes out as text with every call and result written out. A
+/// newest entry over `preserve` on its own is summarized with the rest.
+/// When everything fits, the kept part starts at the last user message or
+/// assistant reply, so there is something to summarize; when that is the
+/// first message, all of it is summarized — unless the previous checkpoint
+/// kept `previous_recent` text, which then is what gets summarized while
+/// everything since stays.
 /// `None` when the messages hold no conversation at all.
 pub(crate) fn split(messages: &[Message], preserve: u64, previous_recent: bool) -> Option<Split> {
     let entries = entries(messages);
     if entries.is_empty() {
         return None;
     }
-    let dropped = oldest_to_drop(&entries, preserve).min(entries.len() - 1);
-    let later_than_first = |at: usize| (at > 0).then_some(at);
-    let start = entries[..=dropped]
-        .iter()
-        .rposition(|entry| entry.boundary)
-        .and_then(later_than_first)
-        .or_else(|| {
-            entries
-                .iter()
-                .rposition(|entry| entry.boundary)
-                .and_then(later_than_first)
-        })
-        .unwrap_or(if previous_recent { 0 } else { entries.len() });
+    let start = match tail_start(&entries, preserve) {
+        0 => entries
+            .iter()
+            .rposition(|entry| entry.boundary)
+            .filter(|&at| at > 0)
+            .unwrap_or(if previous_recent { 0 } else { entries.len() }),
+        start => start,
+    };
     let kept = &entries[start..];
     Some(Split {
         older: kept.first().map_or(messages.len(), |entry| entry.at),
@@ -96,36 +102,16 @@ pub(crate) fn split(messages: &[Message], preserve: u64, previous_recent: bool) 
             .iter()
             .map(|entry| entry.text.as_str())
             .collect::<Vec<_>>()
-            .join("\n\n"),
+            .join(SEPARATOR),
     })
-}
-
-/// The transcript the summary request is given, as exchanges: the previous
-/// checkpoint's kept text first, then one per user message with everything
-/// after it, so dropping the oldest drops whole exchanges.
-pub(crate) fn exchanges(previous_recent: &str, messages: &[Message]) -> Vec<String> {
-    let mut exchanges: Vec<String> = Vec::new();
-    if !previous_recent.is_empty() {
-        exchanges.push(previous_recent.to_string());
-    }
-    for entry in entries(messages) {
-        match exchanges.last_mut() {
-            Some(last) if !entry.user => {
-                last.push('\n');
-                last.push_str(&entry.text);
-            }
-            _ => exchanges.push(entry.text),
-        }
-    }
-    exchanges
 }
 
 /// The summary request's one user message: the template, the earlier
 /// summary to fold in when there is one, then the transcript, noting how
 /// many of its oldest exchanges were `omitted` to make it fit.
-pub(crate) fn summary_request(
+pub(crate) fn summary_request<S: AsRef<str>>(
     previous: Option<&str>,
-    exchanges: &[String],
+    exchanges: &[S],
     omitted: usize,
 ) -> String {
     let mut prompt = SUMMARY_PROMPT.trim_end().to_string();
@@ -143,24 +129,11 @@ pub(crate) fn summary_request(
         };
         prompt.push_str(&format!("\n\n[{omitted} older {noun} omitted]"));
     }
-    if !exchanges.is_empty() {
-        prompt.push_str("\n\n");
-        prompt.push_str(&exchanges.join("\n\n"));
+    for exchange in exchanges {
+        prompt.push_str(SEPARATOR);
+        prompt.push_str(exchange.as_ref());
     }
     prompt
-}
-
-/// Where the transcript starts once the oldest exchanges past `first` are
-/// dropped until the request fits `target` tokens. At least one is dropped
-/// and one kept: `None` when even the newest alone does not fit.
-pub(crate) fn shrink(
-    previous: Option<&str>,
-    exchanges: &[String],
-    first: usize,
-    target: u64,
-) -> Option<usize> {
-    (first + 1..exchanges.len())
-        .find(|&from| text_tokens(&summary_request(previous, &exchanges[from..], from)) <= target)
 }
 
 /// The user message a request starts with in place of everything a
@@ -188,71 +161,91 @@ fn entries(messages: &[Message]) -> Vec<Entry> {
         .iter()
         .enumerate()
         .filter_map(|(at, message)| {
-            let text = entry(message)?;
+            let text = entry(message, Level::Whole)?;
             Some(Entry {
                 at,
                 text,
                 boundary: matches!(message, Message::User(_) | Message::Assistant(_)),
-                user: matches!(message, Message::User(_)),
             })
         })
         .collect()
 }
 
-/// One message as transcript text: `[User]: …`, `[Assistant]: …`,
-/// `[Assistant tool call]: <name> <arguments>`, `[Tool result]: …` with
-/// results cut, and `[Read <mime>: <file>]` for each image a result showed,
-/// then the removal note, since the summary request carries no image.
-/// `None` for what a transcript leaves out.
-fn entry(message: &Message) -> Option<String> {
-    let text =
-        match message {
-            Message::System(_) | Message::Compaction { .. } => return None,
-            Message::User(text) => format!("[User]: {text}"),
-            Message::Assistant(reply) => {
-                let mut lines = Vec::new();
-                if !reply.text.trim().is_empty() {
-                    lines.push(format!("[Assistant]: {}", reply.text));
-                }
-                lines.extend(reply.tool_calls.iter().map(|call| {
-                    format!("[Assistant tool call]: {} {}", call.name, call.arguments)
-                }));
-                if lines.is_empty() {
-                    return None;
-                }
-                lines.join("\n")
+/// One message as transcript text at `level`: `[User]: …`,
+/// `[Assistant]: …`, `[Assistant tool call]: <name> <arguments>`,
+/// `[Tool result]: …` with results cut, and `[Read <mime>: <file>]` for
+/// each image a result showed, then the removal note, since the summary
+/// request carries no image. `None` for what a transcript, or the level,
+/// leaves out.
+fn entry(message: &Message, level: Level) -> Option<String> {
+    let text = match message {
+        Message::System(_) | Message::Compaction { .. } => return None,
+        _ if level == Level::Omitted => return None,
+        Message::User(text) if level >= Level::UserOnly => format!("[User]: {}", clip(text)),
+        Message::User(text) => format!("[User]: {text}"),
+        Message::Assistant(_) | Message::ToolResult { .. } if level >= Level::UserOnly => {
+            return None;
+        }
+        Message::Assistant(reply) => {
+            let mut lines = Vec::new();
+            if !reply.text.trim().is_empty() {
+                lines.push(format!("[Assistant]: {}", reply.text));
             }
-            Message::ToolResult {
-                content, images, ..
-            } => {
-                let mut text = format!("[Tool result]: {}", cut(content, TOOL_RESULT_MAX_CHARS));
-                for image in images {
-                    text.push_str(&format!(
-                        "\n[Read {}: {}]",
-                        image.mime,
-                        image.path.display()
-                    ));
-                }
-                if !images.is_empty() {
-                    text.push('\n');
-                    text.push_str(IMAGE_REMOVED);
-                }
-                text
+            lines.extend(reply.tool_calls.iter().map(|call| {
+                let arguments = match level {
+                    Level::Whole => Cow::Borrowed(call.arguments.as_str()),
+                    _ => clip(&call.arguments),
+                };
+                format!("[Assistant tool call]: {} {arguments}", call.name)
+            }));
+            if lines.is_empty() {
+                return None;
             }
-        };
+            lines.join("\n")
+        }
+        Message::ToolResult { .. } if level >= Level::ResultsOmitted => {
+            "[Tool result omitted]".to_string()
+        }
+        Message::ToolResult {
+            content, images, ..
+        } => {
+            let mut text = format!("[Tool result]: {}", cut(content, TOOL_RESULT_MAX_CHARS));
+            for image in images {
+                text.push_str(&format!(
+                    "\n[Read {}: {}]",
+                    image.mime,
+                    image.path.display()
+                ));
+            }
+            if !images.is_empty() {
+                text.push('\n');
+                text.push_str(IMAGE_REMOVED);
+            }
+            text
+        }
+    };
     Some(text)
 }
 
-/// How many of the oldest `entries` go so the rest fit `budget` tokens.
-fn oldest_to_drop(entries: &[Entry], budget: u64) -> usize {
-    let mut total = 0;
+/// Where the newest `entries` whose text, joined with [`SEPARATOR`], fits
+/// `budget` tokens start: `entries.len()` when not even the newest does.
+/// Measured as the joined text, since summing each entry's rounded-down
+/// estimate lets the tail grow past its budget.
+fn tail_start(entries: &[Entry], budget: u64) -> usize {
+    let most = max_chars(budget);
+    let mut bytes = 0;
     let mut start = entries.len();
     while start > 0 {
-        let next = total + text_tokens(&entries[start - 1].text);
-        if next > budget {
+        let separator = if start == entries.len() {
+            0
+        } else {
+            SEPARATOR.len()
+        };
+        let next = bytes + separator + entries[start - 1].text.len();
+        if next > most {
             break;
         }
-        total = next;
+        bytes = next;
         start -= 1;
     }
     start
@@ -269,6 +262,12 @@ fn cut(text: &str, max: usize) -> String {
 /// Text's size in tokens, estimated as chars / 4, as opencode does.
 pub(crate) fn text_tokens(text: &str) -> u64 {
     text.len() as u64 / 4
+}
+
+/// The longest text, in bytes as `text_tokens` measures it, that counts
+/// as at most `tokens`.
+fn max_chars(tokens: u64) -> usize {
+    usize::try_from(tokens.saturating_mul(4).saturating_add(3)).unwrap_or(usize::MAX)
 }
 
 /// What one image a tool showed is counted as: what a screenshot at the

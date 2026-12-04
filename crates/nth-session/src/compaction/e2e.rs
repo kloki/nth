@@ -409,7 +409,7 @@ async fn a_save_from_before_compaction_still_loads_and_runs() {
 }
 
 #[tokio::test]
-async fn a_split_turn_keeps_every_tool_call_with_its_result() {
+async fn a_split_turn_keeps_its_tail_in_budget_and_no_call_apart_from_its_result() {
     let mut session = Session::new("glm-5.3", "/repo".into());
     let calls = Message::Assistant(AssistantMessage {
         tool_calls: vec![
@@ -430,13 +430,13 @@ async fn a_split_turn_keeps_every_tool_call_with_its_result() {
         assistant("done"),
     ]);
     // A budget that fits the results and the answer but not the calls
-    // before them: the kept part moves back to the calls, never starting on
-    // a result.
-    let result = |content: String| compaction::text_tokens(&format!("[Tool result]: {content}"));
-    session.env.compaction.preserve = result("one".repeat(200))
-        + result("two".repeat(200))
-        + result("three".repeat(200))
-        + compaction::text_tokens("[Assistant]: done");
+    // before them: the kept part is text, so it starts on the first result
+    // rather than step back to the calls past its budget.
+    let tail = ["one", "two", "three"]
+        .map(|say| format!("[Tool result]: {}", say.repeat(200)))
+        .join("\n\n")
+        + "\n\n[Assistant]: done";
+    session.env.compaction.preserve = compaction::text_tokens(&tail);
     let summarizer = Scripted::new(vec![vec![StreamEvent::TextDelta("split summary".into())]]);
 
     compact(&mut session, &summarizer).await.expect("compacts");
@@ -450,22 +450,15 @@ async fn a_split_turn_keeps_every_tool_call_with_its_result() {
         panic!("the marker is last: {:?}", session.messages);
     };
     assert_eq!(summary, "split summary");
-    assert!(
-        recent.starts_with("[Assistant tool call]: echo {\"say\":\"one\"}"),
-        "the kept part starts inside the turn, at the calls: {recent}"
-    );
-    for say in ["one", "two", "three"] {
-        assert!(
-            recent.contains(&format!("[Tool result]: {}", say.repeat(200))),
-            "each result stays with its call: {recent}"
-        );
-    }
+    assert_eq!(recent, &tail, "the kept part starts inside the turn");
+    assert!(compaction::text_tokens(recent) <= session.env.compaction.preserve);
     let [Message::User(summary_prompt)] = &requests(&summarizer)[0][..] else {
         panic!("one user message");
     };
     assert!(
-        summary_prompt.contains("[User]: work"),
-        "the prompt that opened the turn is summarized: {summary_prompt}"
+        summary_prompt.contains("[User]: work")
+            && summary_prompt.contains("[Assistant tool call]: echo {\"say\":\"three\"}"),
+        "the prompt that opened the turn and its calls are summarized: {summary_prompt}"
     );
 
     let provider = Scripted::new(vec![vec![StreamEvent::TextDelta("ok".into())]]);
@@ -717,8 +710,9 @@ async fn a_summary_request_that_overflows_stops_as_too_big_to_compact() {
     assert!(matches!(&result, Err(Error::TooBigToCompact)), "{result:?}");
     assert_eq!(
         provider.requests(),
-        2,
-        "the refused step and the refused summary, no retry loop"
+        3,
+        "the refused step, the refused summary and the summary shortened to the \
+         question, never the same one twice and no retry loop"
     );
     assert_eq!(session.messages, before, "nothing was summarized away");
 }
