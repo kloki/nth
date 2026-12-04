@@ -60,6 +60,9 @@ pub(crate) struct Model {
     pub(crate) canonical_model_id: Option<String>,
     /// What it takes and gives besides text.
     pub(crate) modalities: Option<Modalities>,
+    /// The line of models it belongs to (`gemini-pro`, `deepseek-flash`),
+    /// which says how long its headers may take to come.
+    pub(crate) family: Option<String>,
 }
 
 #[derive(Deserialize, Default)]

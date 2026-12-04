@@ -35,8 +35,9 @@ pub fn parse(text: &str) -> Result<(Value, &str), String> {
     let (yaml, body) = close(rest).ok_or("frontmatter has no closing ---")?;
     let value = match serde_norway::from_str::<Value>(yaml) {
         Ok(value) => value,
-        // Retry the way opencode does: plain values with a colon in them
-        // are the usual reason hand-written frontmatter is not valid YAML.
+        // Retry the way opencode does: plain values with a colon in them,
+        // or that open with a tag such as `[Beta] text`, are the usual
+        // reasons hand-written frontmatter is not valid YAML.
         Err(first) => serde_norway::from_str::<Value>(&sanitize(yaml))
             .map_err(|_| format!("frontmatter is not valid YAML: {first}"))?,
     };
@@ -71,13 +72,13 @@ fn close(rest: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Turns `key: value: with colons` into a block scalar, which YAML takes
-/// as plain text.
+/// Turns `key: value: with colons` and `key: [Tag] text` into block
+/// scalars, which YAML takes as plain text.
 fn sanitize(yaml: &str) -> String {
     let mut out = String::with_capacity(yaml.len());
     for line in yaml.lines() {
         match top_level_pair(line) {
-            Some((key, value)) if value.contains(':') && !is_structured(value) => {
+            Some((key, value)) if is_text(line, value) => {
                 out.push_str(&format!("{key}: |-\n  {value}\n"));
             }
             _ => {
@@ -98,9 +99,22 @@ fn top_level_pair(line: &str) -> Option<(&str, &str)> {
     (identifier && !key.is_empty()).then(|| (key, value.trim()))
 }
 
-/// Values YAML already reads as something other than a plain string.
-fn is_structured(value: &str) -> bool {
-    value.starts_with(['"', '\'', '|', '>', '[', '{'])
+/// Whether `value`, on `line`, is text the author meant as a string but
+/// YAML does not read as one.
+fn is_text(line: &str, value: &str) -> bool {
+    if value.starts_with(['"', '\'', '|', '>']) {
+        return false;
+    }
+    if !value.starts_with(['[', '{']) {
+        return value.contains(':');
+    }
+    // A flow list or map followed by more text, as `[Beta] Does X` is.
+    // `tools: [read, write]` parses on its own and stays a list, and one
+    // left unclosed is still an error.
+    let tagged = value
+        .match_indices([']', '}'])
+        .any(|(at, _)| !value[at + 1..].trim().is_empty());
+    tagged && serde_norway::from_str::<Value>(line).is_err()
 }
 
 #[cfg(test)]
@@ -145,6 +159,27 @@ mod tests {
                 front("research", "Use when: the user asks about opencode"),
                 "body"
             ))
+        );
+    }
+
+    #[test]
+    fn a_leading_tag_is_text() {
+        let text = "---\nname: beta\ndescription: [Beta] Does X\ntools: [read, write]\n---\nbody";
+
+        let (value, body) = parse(text).expect("parses");
+
+        assert_eq!(body, "body");
+        assert_eq!(
+            field(&value, "description").as_deref(),
+            Some("[Beta] Does X")
+        );
+        assert_eq!(
+            value.get("tools"),
+            Some(&serde_norway::from_str::<Value>("[read, write]").expect("a list"))
+        );
+        assert_eq!(
+            split("---\nname: x\ndescription: {Tag} Use when: asked\n---\nbody"),
+            Ok((front("x", "{Tag} Use when: asked"), "body"))
         );
     }
 
