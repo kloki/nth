@@ -43,8 +43,7 @@ impl Turn<'_> {
     /// the history never holds two user messages in a row. A prompt that
     /// waits takes its place: what you typed supersedes going on with the
     /// old work. `true` when a prompt was handed over.
-    pub(super) async fn hand_over(&mut self, continuation: Option<String>) -> bool {
-        let curios = self.take_curios();
+    pub(super) async fn hand_over(&mut self, continuation: Option<&str>) -> bool {
         let loaded = self
             .ctx
             .instructions
@@ -52,13 +51,25 @@ impl Turn<'_> {
             .expect("loaded instructions lock poisoned")
             .clone();
         let changed = instructions_notice(&self.ctx.watch.changes(loaded).await);
+        // Cancelled while the files were looked at: no step follows to
+        // answer a note or a prompt, so the inbox keeps what waits for the
+        // next turn. A change already read is the watch's only copy, so it
+        // still goes in, alone, and the next prompt joins its message.
+        if self.cancel.is_cancelled() {
+            if let Some(changed) = changed {
+                self.messages.push(Message::User(changed.clone()));
+                emit(self.events, self.cancel, Event::Notice(changed)).await;
+            }
+            return false;
+        }
+        let curios = self.take_curios();
         let notices = [changed, curios, self.inbox.take_notices()]
             .into_iter()
             .flatten();
         let notices = Some(notices.collect::<Vec<_>>().join("\n")).filter(|n| !n.is_empty());
         let prompts = self.inbox.take_prompts();
         let prompted = prompts.is_some();
-        let continuation = continuation.filter(|_| !prompted);
+        let continuation = continuation.filter(|_| !prompted).map(str::to_string);
         let shown = [notices.clone(), prompts.clone(), continuation.clone()];
         let shown = shown.into_iter().flatten().collect::<Vec<_>>().join("\n");
         let sent = [
@@ -117,6 +128,50 @@ mod tests {
         Inbox,
         agent_loop::{Turn, tests::*},
     };
+
+    /// A cancel that lands while `hand_over` looks at the instruction files
+    /// is read after that await; with no files watched the await is
+    /// immediate, so a token cancelled up front stands in for one that
+    /// fires inside it, which no test can time.
+    #[tokio::test]
+    async fn a_cancelled_hand_over_takes_nothing_from_the_inbox() {
+        let provider = Scripted::new(Vec::new());
+        let ctx = ToolContext::new(".".into());
+        let inbox = Inbox::new();
+        inbox.post_prompt("do the other thing".into());
+        inbox.monitor_line(1, "ci", std::path::Path::new("/l/1.log"), "failed".into());
+        let (tx, mut rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut messages = vec![Message::User("go".into())];
+
+        let mut last_usage = None;
+        let prompted = Turn {
+            provider: &provider,
+            route: ROUTE,
+            tools: &[],
+            ctx: &ctx,
+            inbox: &inbox,
+            receipts: None,
+            messages: &mut messages,
+            spend: &mut spend(),
+            last_usage: &mut last_usage,
+            events: &tx,
+            cancel: &cancel,
+        }
+        .hand_over(Some("go on"))
+        .await;
+
+        assert!(!prompted);
+        assert_eq!(
+            messages,
+            [Message::User("go".into())],
+            "no note or prompt that no step would answer"
+        );
+        assert!(rx.try_recv().is_err(), "nothing shown");
+        assert_eq!(inbox.take_prompts().as_deref(), Some("do the other thing"));
+        assert!(inbox.take_notices().is_some(), "the notice waits too");
+    }
 
     /// Starts a monitor that says one line straight away, which the
     /// front-end puts in the inbox while the tools still run.

@@ -19,7 +19,8 @@ use super::{
 };
 use crate::{
     Error, FrontEnd, Session, Spend,
-    agent_loop::{output_limit, settle_unanswered},
+    agent_loop::settle_unanswered,
+    inbox::{NoticeSummary, split_notices},
 };
 
 /// How long a turn has to end once it was cancelled, by its budget, a stop
@@ -580,7 +581,7 @@ fn last_answer(session: &Session) -> String {
             text
         });
         match before {
-            [earlier @ .., Message::User(note)] if output_limit::strip(note) == Some("") => {
+            [earlier @ .., Message::User(said)] if asks_to_go_on(said) => {
                 rest = earlier;
                 continued = true;
             }
@@ -590,6 +591,13 @@ fn last_answer(session: &Session) -> String {
     parts.reverse();
     parts.retain(|part| !part.is_empty());
     parts.join("\n\n")
+}
+
+/// Whether `said` is the loop's hand-over after a cut reply: its note last,
+/// behind any notices that waited, and nothing you typed.
+fn asks_to_go_on(said: &str) -> bool {
+    let (notices, rest) = split_notices(said);
+    rest.is_empty() && notices.last() == Some(&NoticeSummary::OutputLimit)
 }
 
 /// `text` without the note a provider ends a cut reply with, which in a
@@ -692,6 +700,8 @@ mod tests {
                 ..Default::default()
             })
         };
+        use crate::agent_loop::output_limit;
+
         let note = || Message::User(output_limit::note(false).into());
         let mut session = session();
         session.messages = vec![
@@ -707,6 +717,15 @@ mod tests {
         ];
 
         assert_eq!(last_answer(&session), "first half\n\nsecond half");
+
+        // Notices that waited ride in front of the note, in its message.
+        let monitor = "<monitor id=\"1\" description=\"ci\" log=\"/l/1.log\">\nfailed\n</monitor>";
+        session.messages[6] = Message::User(format!("{monitor}\n{}", output_limit::note(false)));
+        assert_eq!(last_answer(&session), "first half\n\nsecond half");
+        // A prompt you sent took the note's place: the answer starts after it.
+        session.messages[6] = Message::User("do the other thing".into());
+        assert_eq!(last_answer(&session), "second half");
+        session.messages[6] = note();
 
         // A turn the third cut ended keeps its note: the answer stops there.
         session.messages.push(note());

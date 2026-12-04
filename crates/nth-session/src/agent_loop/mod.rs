@@ -304,11 +304,11 @@ impl Turn<'_> {
             match cut {
                 Some(cut) if go_on && continued < output_limit::MAX_CONTINUATIONS => {
                     let note = output_limit::note(cut.calls_dropped);
+                    continued += 1;
                     // You spoke, so a later cut starts the count over.
-                    continued = match self.hand_over(Some(note.to_string())).await {
-                        true => 0,
-                        false => continued + 1,
-                    };
+                    if self.hand_over(Some(note)).await {
+                        continued = 0;
+                    }
                     continue;
                 }
                 Some(_) => {}
