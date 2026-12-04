@@ -141,9 +141,20 @@ impl Protocol for State {
 
     fn finish(&mut self, out: &mut Out) {
         let calls = std::mem::take(&mut self.calls);
-        if self.finish_reason.as_deref() == Some("length") {
-            stream::cut(self.text, !calls.is_empty(), out);
-            return;
+        match self.finish_reason.as_deref() {
+            Some("length") => return stream::cut(self.text, !calls.is_empty(), out),
+            // Z.AI says `sensitive` for a reply its safety review blocked.
+            Some("content_filter" | "sensitive") => {
+                return stream::filtered(self.text, !calls.is_empty(), out);
+            }
+            // Z.AI stops with it when the prompt and the reply fill the
+            // window: compacting, as for a request refused as too long, is
+            // what lets it answer.
+            Some(reason @ "model_context_window_exceeded") => {
+                out.push_back(Err(stream::window_filled(reason)));
+                return;
+            }
+            _ => {}
         }
         // Some servers send no id. The result has to name its call, a
         // server that checks ids refuses an empty one, and Anthropic refuses
@@ -514,6 +525,70 @@ mod tests {
         };
         assert!(error.downcast_ref::<ContextOverflow>().is_some(), "{error}");
         assert_eq!(retry(error), None, "compacting, not retrying, is the fix");
+    }
+
+    /// The cut fixture, stopped for `reason` rather than its length.
+    fn finished_for(reason: &str) -> String {
+        std::str::from_utf8(CUT).expect("utf-8 fixture").replace(
+            "\"finish_reason\":\"length\"",
+            &format!("\"finish_reason\":\"{reason}\""),
+        )
+    }
+
+    /// OpenAI's `content_filter`, and Z.AI's `sensitive` for a reply its
+    /// safety review blocked.
+    #[tokio::test]
+    async fn a_filtered_reply_says_so() {
+        for reason in ["content_filter", "sensitive"] {
+            let input = finished_for(reason);
+            let events = replay_bytes(input.as_bytes(), input.len()).await;
+            assert_eq!(
+                text(events),
+                [
+                    "The essay so far".to_string(),
+                    " runs lo".into(),
+                    format!("\n\n{}", stream::FILTER_NOTE)
+                ],
+                "{reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_filtered_reply_runs_none_of_its_calls() {
+        let fixture = std::str::from_utf8(FIXTURE).expect("utf-8 fixture");
+        let input = fixture.replace(
+            "\"finish_reason\":\"tool_calls\"",
+            "\"finish_reason\":\"content_filter\"",
+        );
+        let events = replay_bytes(input.as_bytes(), input.len()).await;
+        assert!(runs_no_tools(&events));
+        assert_eq!(
+            text(events).last().map(String::as_str),
+            Some(format!("\n\n{}", stream::FILTER_NOTE_WITH_CALLS).as_str())
+        );
+    }
+
+    /// Z.AI stops with it when the prompt and the reply fill the window.
+    #[tokio::test]
+    async fn a_reply_that_filled_the_window_is_a_context_overflow() {
+        let input = finished_for("model_context_window_exceeded");
+        let events = replay_bytes(input.as_bytes(), input.len()).await;
+        assert!(runs_no_tools(&events));
+        let Some(Err(error)) = events.last() else {
+            panic!("expected an error, got {events:?}");
+        };
+        assert!(
+            matches!(
+                error,
+                Error::Provider {
+                    overflow: true,
+                    retryable: false,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
     }
 
     /// An ordinary refusal that says nothing about a limit.

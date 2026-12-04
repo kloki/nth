@@ -49,8 +49,8 @@ pub(crate) enum Error {
         message: String,
         /// A rate limit or a server failure.
         retryable: bool,
-        /// A refusal as too long, which is compacted for like one refused
-        /// upfront. Only chat completions' gateways say so in-stream.
+        /// A refusal as too long, or a reply stopped because it filled the
+        /// window, which is compacted for like a request refused upfront.
         overflow: bool,
     },
     /// Signing the request failed before it was sent: a ChatGPT login
@@ -255,6 +255,22 @@ pub(crate) fn cut(after_text: bool, calls_dropped: bool, out: &mut Out) {
     } else {
         CUT_NOTE
     };
+    push_note(note, after_text, out);
+}
+
+/// Ends a reply the provider's content filter stopped, as [`cut`] ends one
+/// cut at the limit: its text is kept, its tool calls may be partial and
+/// are dropped, and the note says why, so the turn never ends in silence.
+pub(crate) fn filtered(after_text: bool, calls_dropped: bool, out: &mut Out) {
+    let note = if calls_dropped {
+        FILTER_NOTE_WITH_CALLS
+    } else {
+        FILTER_NOTE
+    };
+    push_note(note, after_text, out);
+}
+
+fn push_note(note: &str, after_text: bool, out: &mut Out) {
     let note = if after_text {
         format!("\n\n{note}")
     } else {
@@ -263,9 +279,23 @@ pub(crate) fn cut(after_text: bool, calls_dropped: bool, out: &mut Out) {
     out.push_back(Ok(StreamEvent::TextDelta(note)));
 }
 
+/// A reply the provider stopped, as `reason` says, because the input and
+/// the reply filled the context window: an overflow, which the session
+/// compacts for and replays, like a request refused as too long.
+pub(crate) fn window_filled(reason: &str) -> Error {
+    Error::Provider {
+        message: format!("provider error {reason}: the context window is full"),
+        retryable: false,
+        overflow: true,
+    }
+}
+
 pub(crate) const CUT_NOTE: &str = "[reply cut at the output token limit]";
 pub(crate) const CUT_NOTE_WITH_CALLS: &str =
     "[reply cut at the output token limit; its tool calls were dropped]";
+pub(crate) const FILTER_NOTE: &str = "[reply stopped by the provider's content filter]";
+pub(crate) const FILTER_NOTE_WITH_CALLS: &str =
+    "[reply stopped by the provider's content filter; its tool calls were dropped]";
 
 /// Whether the protocol's closing event arrived and it emitted the end.
 pub(crate) enum Flow {

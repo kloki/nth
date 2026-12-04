@@ -53,7 +53,11 @@ pub(crate) fn provider_error(kind: String, message: String) -> Error {
         "rate_limit_error" | "overloaded_error" | "api_error"
     );
     Error::Provider {
-        message: format!("provider error {kind}: {message}"),
+        message: if kind.is_empty() {
+            format!("provider error: {message}")
+        } else {
+            format!("provider error {kind}: {message}")
+        },
         retryable,
         overflow: false,
     }
@@ -127,18 +131,17 @@ impl Protocol for State {
             event::Event::MessageStart { message } => {
                 self.usage.update(message.usage.unwrap_or_default());
             }
+            // A relay may repeat a block's start, even after some of its
+            // input; the first one stands, so no fragment is lost.
             event::Event::ContentBlockStart {
                 index,
                 content_block: event::Block::ToolUse { id, name },
             } => {
-                self.calls.insert(
-                    index,
-                    ToolCall {
-                        id,
-                        name,
-                        arguments: String::new(),
-                    },
-                );
+                self.calls.entry(index).or_insert(ToolCall {
+                    id,
+                    name,
+                    arguments: String::new(),
+                });
             }
             event::Event::ContentBlockDelta { index, delta } => match delta {
                 event::Delta::Text { text } if !text.is_empty() => {
@@ -186,9 +189,17 @@ impl Protocol for State {
 
     fn finish(&mut self, out: &mut Out) {
         let calls = std::mem::take(&mut self.calls);
-        if self.stop_reason.as_deref() == Some("max_tokens") {
-            stream::cut(self.text, !calls.is_empty(), out);
-            return;
+        match self.stop_reason.as_deref() {
+            Some("max_tokens") => return stream::cut(self.text, !calls.is_empty(), out),
+            // Claude's safety classifiers stopped the reply.
+            Some("refusal") => return stream::filtered(self.text, !calls.is_empty(), out),
+            // The input and the reply filled the window: compacting, as
+            // for a request refused as too long, is what lets it answer.
+            Some(reason @ "model_context_window_exceeded") => {
+                out.push_back(Err(stream::window_filled(reason)));
+                return;
+            }
+            _ => {}
         }
         out.extend(calls.into_values().map(|mut call| {
             // A call without parameters streams no input at all.
@@ -381,6 +392,148 @@ mod tests {
                 " files.".into(),
                 format!("\n\n{}", stream::CUT_NOTE_WITH_CALLS)
             ]
+        );
+    }
+
+    /// The cut fixture, stopped for `reason` rather than its length.
+    fn stopped_for(reason: &str) -> String {
+        std::str::from_utf8(CUT).expect("utf-8 fixture").replace(
+            "\"stop_reason\":\"max_tokens\"",
+            &format!("\"stop_reason\":\"{reason}\""),
+        )
+    }
+
+    /// Claude's streaming classifiers stop a reply with `refusal`.
+    #[tokio::test]
+    async fn a_refused_reply_says_so() {
+        let input = stopped_for("refusal");
+        let events = replay_bytes(input.as_bytes(), input.len()).await;
+        assert_eq!(
+            text(events),
+            [
+                "The essay so far".to_string(),
+                " runs lo".into(),
+                format!("\n\n{}", stream::FILTER_NOTE)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_reply_runs_none_of_its_calls() {
+        let fixture = std::str::from_utf8(FIXTURE).expect("utf-8 fixture");
+        let input = fixture.replace(
+            "\"stop_reason\":\"tool_use\"",
+            "\"stop_reason\":\"refusal\"",
+        );
+        let events = replay_bytes(input.as_bytes(), input.len()).await;
+        assert!(runs_no_tools(&events));
+        assert_eq!(
+            text(events).last().map(String::as_str),
+            Some(format!("\n\n{}", stream::FILTER_NOTE_WITH_CALLS).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_filled_the_window_is_a_context_overflow() {
+        let input = stopped_for("model_context_window_exceeded");
+        let events = replay_bytes(input.as_bytes(), input.len()).await;
+        let Some(Err(error)) = events.last() else {
+            panic!("expected an error, got {events:?}");
+        };
+        assert!(
+            matches!(
+                error,
+                Error::Provider {
+                    overflow: true,
+                    retryable: false,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A relay that repeats a tool call's block start mid-call must not
+    /// lose the arguments streamed before it.
+    #[tokio::test]
+    async fn a_repeated_block_start_keeps_the_call_so_far() {
+        let fixture = std::str::from_utf8(FIXTURE).expect("utf-8 fixture");
+        let start = fixture
+            .lines()
+            .find(|line| line.contains("content_block_start") && line.contains("toolu_01A"))
+            .expect("the read call's start");
+        let first_delta = fixture
+            .lines()
+            .find(|line| line.contains("fileP"))
+            .expect("the read call's first non-empty fragment");
+        let input = fixture.replacen(first_delta, &format!("{first_delta}\n\n{start}"), 1);
+        assert_ne!(input, fixture);
+        let events = replay_bytes(input.as_bytes(), input.len()).await;
+        let events: Vec<_> = events.into_iter().map(|e| e.expect("valid")).collect();
+        assert_eq!(events, replay(FIXTURE.len()).await);
+    }
+
+    #[tokio::test]
+    async fn null_fields_count_as_absent() {
+        let input = b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":null}}}\n\n\
+            data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":null}}\n\n\
+            data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n\
+            data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":null}}\n\n\
+            data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"glob\",\"input\":null}}\n\n\
+            data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":null}}\n\n\
+            data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2,\"cache_read_input_tokens\":null}}\n\n\
+            data: {\"type\":\"message_stop\"}\n\n";
+        let events = replay_bytes(input, input.len()).await;
+        let events: Vec<_> = events.into_iter().map(|e| e.expect("valid")).collect();
+        assert_eq!(
+            events,
+            [
+                StreamEvent::TextDelta("OK".into()),
+                StreamEvent::Usage(Usage {
+                    input: 5,
+                    output: 2,
+                    cache_read: None,
+                    cache_write: None,
+                    reasoning: None,
+                }),
+                StreamEvent::ToolCall(ToolCall {
+                    id: "toolu_1".into(),
+                    name: "glob".into(),
+                    arguments: "{}".into(),
+                }),
+            ]
+        );
+    }
+
+    /// Gateways send frames without a `type` as keep-alives, and some
+    /// carry an error in one.
+    #[tokio::test]
+    async fn untyped_frames_are_skipped_unless_they_carry_an_error() {
+        let fixture = std::str::from_utf8(FIXTURE).expect("utf-8 fixture");
+        let input = fixture.replace(
+            "event: content_block_start",
+            "data: {}\n\ndata: {\"gateway\":\"keep-alive\"}\n\ndata: {\"error\":null}\n\nevent: content_block_start",
+        );
+        let events = replay_bytes(input.as_bytes(), input.len()).await;
+        let events: Vec<_> = events.into_iter().map(|e| e.expect("valid")).collect();
+        assert_eq!(events, replay(FIXTURE.len()).await);
+
+        let input = [
+            fixture_until("event: content_block_start"),
+            b"data: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+        ]
+        .concat();
+        let events = replay_bytes(&input, input.len()).await;
+        let Some(Err(error)) = events.last() else {
+            panic!("expected an error, got {events:?}");
+        };
+        assert!(
+            matches!(
+                error,
+                Error::Provider { message, retryable: true, .. }
+                    if message == "provider error overloaded_error: Overloaded"
+            ),
+            "{error:?}"
         );
     }
 

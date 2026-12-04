@@ -20,7 +20,11 @@ use crate::{
 pub(crate) fn provider_error(kind: String, message: String) -> Error {
     let retryable = matches!(kind.as_str(), "rate_limit_exceeded" | "server_error");
     Error::Provider {
-        message: format!("provider error {kind}: {message}"),
+        message: if kind.is_empty() {
+            format!("provider error: {message}")
+        } else {
+            format!("provider error {kind}: {message}")
+        },
         retryable,
         overflow: false,
     }
@@ -140,8 +144,12 @@ impl Protocol for State {
                     arguments = "{}".into();
                 }
                 self.called = true;
+                // A call whose place a gateway left out goes after the
+                // others rather than over one of them.
+                let index = output_index
+                    .unwrap_or_else(|| self.calls.keys().next_back().map_or(0, |last| last + 1));
                 self.calls.insert(
-                    output_index,
+                    index,
                     ToolCall {
                         id: call_id,
                         name,
@@ -392,6 +400,81 @@ mod tests {
                 format!("\n\n{}", stream::CUT_NOTE_WITH_CALLS)
             ]
         );
+    }
+
+    /// Gateways send `null` for fields they leave out.
+    #[tokio::test]
+    async fn null_fields_count_as_absent() {
+        let input = b"data: {\"type\":\"response.created\",\"response\":null}\n\n\
+            data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":null,\"delta\":\"Hi\"}\n\n\
+            data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":null}\n\n\
+            data: {\"type\":\"response.reasoning_summary_part.added\",\"item_id\":\"rs_1\",\"output_index\":1,\"summary_index\":null}\n\n\
+            data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"delta\":null}\n\n\
+            data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":null}\n\n\
+            data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":null}\n\n\
+            data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":null,\"call_id\":\"call_1\",\"name\":\"glob\",\"arguments\":null,\"namespace\":null}}\n\n\
+            data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":null,\"call_id\":\"call_1\",\"name\":\"glob\",\"arguments\":null,\"namespace\":null}}\n\n\
+            data: {\"type\":\"response.output_item.done\",\"output_index\":null,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n\
+            data: {\"type\":\"response.completed\",\"response\":{\"id\":null,\"output\":null,\"error\":null,\"incomplete_details\":{\"reason\":null},\"usage\":{\"input_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":null,\"cache_write_tokens\":null},\"output_tokens\":null,\"output_tokens_details\":{\"reasoning_tokens\":null}}}}\n\n";
+        let events = replay_bytes(input, input.len()).await;
+        let events: Vec<_> = events.into_iter().map(|e| e.expect("valid")).collect();
+        assert_eq!(
+            events,
+            [
+                StreamEvent::TextDelta("Hi".into()),
+                StreamEvent::Usage(Usage {
+                    input: 5,
+                    output: 0,
+                    cache_read: None,
+                    cache_write: None,
+                    reasoning: None,
+                }),
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "glob".into(),
+                    arguments: "{}".into(),
+                }),
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call_2".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }),
+            ]
+        );
+    }
+
+    /// Gateways send frames without a `type` as keep-alives, and some
+    /// carry an error in one.
+    #[tokio::test]
+    async fn untyped_frames_are_skipped_unless_they_carry_an_error() {
+        let fixture = std::str::from_utf8(FIXTURE).expect("utf-8 fixture");
+        let input = fixture.replace(
+            "event: response.completed",
+            "data: {}\n\ndata: {\"gateway\":\"keep-alive\"}\n\ndata: {\"error\":null}\n\nevent: response.completed",
+        );
+        assert_ne!(input, fixture);
+        let events = replay_bytes(input.as_bytes(), input.len()).await;
+        let events: Vec<_> = events.into_iter().map(|e| e.expect("valid")).collect();
+        assert_eq!(events, replay(FIXTURE.len()).await);
+
+        for (frame, message) in [
+            (
+                "data: {\"error\":{\"type\":\"server_error\",\"message\":\"Upstream failed\"}}\n\n",
+                "provider error server_error: Upstream failed",
+            ),
+            (
+                "data: {\"error\":\"Response with id=resp_1 not found\"}\n\n",
+                "provider error: Response with id=resp_1 not found",
+            ),
+        ] {
+            let input = [fixture_until("event: response.completed"), frame.as_bytes()].concat();
+            let events = replay_bytes(&input, input.len()).await;
+            assert!(runs_no_tools(&events));
+            let Some(Err(error)) = events.last() else {
+                panic!("expected an error, got {events:?}");
+            };
+            assert_eq!(error.to_string(), message);
+        }
     }
 
     /// A call enters the reply only once its item is done, so one cut

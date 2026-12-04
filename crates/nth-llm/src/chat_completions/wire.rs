@@ -3,6 +3,8 @@
 use nth_protocol::{Effort, Message, ToolSpec};
 use serde_json::{Value, json};
 
+use crate::wire::safe_name;
+
 /// `cache_key`, the session id where the provider takes one, keeps a
 /// conversation's requests on the server that has its prompt cached.
 pub(super) fn body(
@@ -116,7 +118,7 @@ fn message(message: &Message, mistral: bool) -> Value {
                         json!({
                             "id": c.id,
                             "type": "function",
-                            "function": { "name": c.name, "arguments": c.arguments },
+                            "function": { "name": safe_name(&c.name), "arguments": c.arguments },
                         })
                     })
                     .collect();
@@ -307,5 +309,28 @@ mod tests {
         let out = body("glm", Effort::Default, None, &[read_an_image()], &[])["messages"].clone();
         assert_eq!(out.as_array().map(Vec::len), Some(2));
         assert_eq!(out[1]["role"], "user");
+    }
+
+    /// A model may call a name no tool declares, such as `a.b.c`; replayed
+    /// as it was, it gets the request refused.
+    #[test]
+    fn an_undeclared_tool_name_goes_back_in_a_form_the_api_takes() {
+        let names = |name: &str| {
+            let reply = Message::Assistant(AssistantMessage {
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                }],
+                ..Default::default()
+            });
+            body("glm", Effort::Default, None, &[reply], &[])["messages"][0]["tool_calls"][0]
+                ["function"]["name"]
+                .clone()
+        };
+        assert_eq!(names("a.b.c"), "a_b_c");
+        assert_eq!(names("mcp:read file"), "mcp_read_file");
+        assert_eq!(names(""), "_");
+        assert_eq!(names("read-file_2"), "read-file_2");
     }
 }

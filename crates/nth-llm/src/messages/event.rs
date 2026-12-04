@@ -1,12 +1,14 @@
 //! Every `data:` line is one JSON event whose `type` repeats the `event:`
 //! field, so the `event:` lines are ignored. Event and block types this does
-//! not know (`ping`, `signature_delta`, ones added later) are skipped.
+//! not know (`ping`, `signature_delta`, ones added later) are skipped, and
+//! so is a frame without a `type` unless it carries an `error`. A `null`
+//! field reads as one left out.
 
 use serde::Deserialize;
 
 use super::provider_error;
 use crate::{
-    sse::{data, excerpt},
+    sse::{Untyped, data, error_text, excerpt, null_as_default, untyped},
     stream::Error,
 };
 
@@ -14,6 +16,7 @@ use crate::{
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     MessageStart {
+        #[serde(default, deserialize_with = "null_as_default")]
         message: Start,
     },
     ContentBlockStart {
@@ -25,6 +28,7 @@ pub enum Event {
         delta: Delta,
     },
     MessageDelta {
+        #[serde(default, deserialize_with = "null_as_default")]
         delta: Stop,
         usage: Option<Usage>,
     },
@@ -36,7 +40,7 @@ pub enum Event {
     Other,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct Start {
     pub usage: Option<Usage>,
 }
@@ -54,16 +58,25 @@ pub enum Block {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Delta {
     #[serde(rename = "text_delta")]
-    Text { text: String },
+    Text {
+        #[serde(default, deserialize_with = "null_as_default")]
+        text: String,
+    },
     #[serde(rename = "thinking_delta")]
-    Thinking { thinking: String },
+    Thinking {
+        #[serde(default, deserialize_with = "null_as_default")]
+        thinking: String,
+    },
     #[serde(rename = "input_json_delta")]
-    InputJson { partial_json: String },
+    InputJson {
+        #[serde(default, deserialize_with = "null_as_default")]
+        partial_json: String,
+    },
     #[serde(other)]
     Other,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct Stop {
     pub stop_reason: Option<String>,
 }
@@ -141,10 +154,17 @@ pub(super) fn parse_line(line: &str) -> Result<Vec<Event>, Error> {
     match serde_json::from_str(data) {
         Ok(Event::Error { error }) => Err(provider_error(error.kind, error.message)),
         Ok(event) => Ok(vec![event]),
-        Err(source) => Err(Error::Parse {
-            source,
-            line: excerpt(data),
-        }),
+        Err(source) => match untyped(data) {
+            Some(Untyped::Skip) => Ok(Vec::new()),
+            Some(Untyped::Error(error)) => Err(match ErrorBody::deserialize(&error) {
+                Ok(body) => provider_error(body.kind, body.message),
+                Err(_) => provider_error(String::new(), error_text(&error)),
+            }),
+            None => Err(Error::Parse {
+                source,
+                line: excerpt(data),
+            }),
+        },
     }
 }
 
