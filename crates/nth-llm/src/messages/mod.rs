@@ -442,8 +442,8 @@ mod tests {
     fn max_tokens_is_the_output_limit_capped() {
         let model = |output| catalog::Model {
             limit: Some(catalog::Limit {
-                context: None,
                 output,
+                ..catalog::Limit::default()
             }),
             ..catalog::Model::default()
         };
