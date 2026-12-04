@@ -98,11 +98,7 @@ impl Turn<'_> {
         previous: Option<&str>,
         exchanges: &[compaction::Exchange],
     ) -> Result<String, Error> {
-        let whole: Vec<&str> = exchanges
-            .iter()
-            .map(|exchange| exchange.at(compaction::Level::Whole))
-            .collect();
-        let mut prompt = compaction::summary_request(previous, &whole, 0);
+        let mut prompt = compaction::whole(previous, exchanges);
         let mut refused = None;
         let mut steps = SHRINK_STEPS.iter();
         loop {
@@ -799,6 +795,51 @@ mod tests {
 
         assert_eq!(summaries(&provider), 1, "the full window compacts");
         assert_eq!(last_summary(&messages), Some("the summary"));
+        assert_eq!(messages.last(), Some(&assistant("done")));
+    }
+
+    /// A window of no size (a catalogue entry saying 0) has no usable room:
+    /// no usage, however large, fires a compaction, and the turn is not
+    /// stopped as over the window either.
+    #[tokio::test]
+    async fn a_window_of_no_size_neither_compacts_nor_stops() {
+        let provider = Scripted::script(vec![
+            Reply::Events(vec![
+                StreamEvent::ToolCall(call("1", "echo", r#"{"say":"hi"}"#)),
+                StreamEvent::Usage(usage(9_000, 10)),
+            ]),
+            Reply::Events(vec![StreamEvent::TextDelta("done".into())]),
+        ]);
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Echo)];
+        let ctx = ToolContext::new(".".into());
+        let cancel = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(64);
+        let mut messages = vec![Message::System("sys".into()), Message::User("go".into())];
+        let mut spent = spend();
+        let mut last_usage = None;
+
+        Turn {
+            provider: &provider,
+            route: Route {
+                context_window: Some(0),
+                ..route(100)
+            },
+            tools: &tools,
+            ctx: &ctx,
+            inbox: &crate::Inbox::default(),
+            receipts: None,
+            messages: &mut messages,
+            spend: &mut spent,
+            last_usage: &mut last_usage,
+            events: &tx,
+            cancel: &cancel,
+        }
+        .run()
+        .await
+        .expect("the turn runs to its answer");
+
+        assert_eq!(summaries(&provider), 0, "nothing to compact into");
+        assert_eq!(provider.requests(), 2, "just the two steps");
         assert_eq!(messages.last(), Some(&assistant("done")));
     }
 

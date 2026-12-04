@@ -81,6 +81,15 @@ pub(crate) fn exchanges(previous_recent: &str, messages: &[Message]) -> Vec<Exch
     recent.into_iter().chain(rendered).collect()
 }
 
+/// The summary request for `exchanges` with nothing shortened or left out.
+pub(crate) fn whole(previous: Option<&str>, exchanges: &[Exchange]) -> String {
+    let texts: Vec<&str> = exchanges
+        .iter()
+        .map(|exchange| exchange.at(Level::Whole))
+        .collect();
+    summary_request(previous, &texts, 0)
+}
+
 /// The summary request for `exchanges`, shortened to fit `target` tokens:
 /// every exchange reaches a level before any reaches the next, oldest
 /// first, and the newest, what the summary most needs, is shortened but
@@ -91,11 +100,7 @@ pub(crate) fn shorten(
     exchanges: &[Exchange],
     target: u64,
 ) -> Option<String> {
-    let whole: Vec<&str> = exchanges
-        .iter()
-        .map(|exchange| exchange.at(Level::Whole))
-        .collect();
-    let prompt = summary_request(previous, &whole, 0);
+    let prompt = whole(previous, exchanges);
     if text_tokens(&prompt) <= target {
         return Some(prompt);
     }
@@ -108,7 +113,10 @@ pub(crate) fn shorten(
     let head = summary_request::<&str>(previous, &[], exchanges.len()).len();
     let room = max_chars(target).saturating_sub(head);
     let mut levels = vec![Level::Whole; exchanges.len()];
-    let mut total: usize = whole.iter().map(|text| size(text)).sum();
+    let mut total: usize = exchanges
+        .iter()
+        .map(|exchange| size(exchange.at(Level::Whole)))
+        .sum();
     for &level in &LEVELS[1..] {
         for (index, exchange) in exchanges.iter().enumerate() {
             if total <= room {

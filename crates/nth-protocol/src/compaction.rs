@@ -155,5 +155,8 @@ mod tests {
         assert_eq!(default.usable(Some(8_000), Some(8_000)), Some(6_800));
         assert_eq!(default.usable(Some(16_000), Some(32_000)), Some(13_600));
         assert_eq!(default.usable(Some(200_000), Some(8_000)), Some(192_000));
+        // The edges: no window leaves no room, and 15% of one token is none.
+        assert_eq!(default.usable(Some(0), Some(8_000)), Some(0));
+        assert_eq!(default.usable(Some(1), None), Some(1));
     }
 }

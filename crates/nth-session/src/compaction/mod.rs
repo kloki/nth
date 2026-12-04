@@ -24,8 +24,8 @@ mod view;
 use std::borrow::Cow;
 
 use nth_protocol::{IMAGE_REMOVED, Message};
-use transcript::clip;
-pub(crate) use transcript::{Exchange, Level, exchanges, shorten};
+pub(crate) use transcript::{Exchange, exchanges, shorten, whole};
+use transcript::{Level, clip};
 pub(crate) use view::effective;
 
 /// Where the last compaction marker in `messages` is, if any: requests
@@ -78,8 +78,9 @@ struct Entry {
 /// newest entry over `preserve` on its own is summarized with the rest.
 /// When everything fits, the kept part starts at the last user message or
 /// assistant reply, so there is something to summarize; when that is the
-/// first message, all of it is summarized — unless the previous checkpoint kept `previous_recent` text,
-/// which then is what gets summarized while everything since stays.
+/// first message, all of it is summarized — unless the previous checkpoint
+/// kept `previous_recent` text, which then is what gets summarized while
+/// everything since stays.
 /// `None` when the messages hold no conversation at all.
 pub(crate) fn split(messages: &[Message], preserve: u64, previous_recent: bool) -> Option<Split> {
     let entries = entries(messages);
