@@ -6,10 +6,13 @@
 //! reports inside the stream, after the 200 status, into
 //! [`Error::Provider`].
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 use futures::{Stream, StreamExt, stream::BoxStream};
-use nth_protocol::{BoxError, ContextOverflow, Request, Retry, StreamEvent};
+use nth_protocol::{BoxError, ContextOverflow, Request, Retry, StreamEvent, ToolCall};
 
 use crate::{
     http::{
@@ -296,6 +299,22 @@ pub(crate) const CUT_NOTE_WITH_CALLS: &str =
 pub(crate) const FILTER_NOTE: &str = "[reply stopped by the provider's content filter]";
 pub(crate) const FILTER_NOTE_WITH_CALLS: &str =
     "[reply stopped by the provider's content filter; its tool calls were dropped]";
+
+/// `calls`, by their place in the reply, each with an id. Some servers
+/// send none, or a gateway a `null` one. The result has to name its call,
+/// a server that checks ids refuses an empty one, and Anthropic refuses one
+/// the history already holds should the session switch to Claude, so the
+/// reply gets a random part shared by its calls and each call its place in
+/// the reply: `call_<random>_<index>`.
+pub(crate) fn with_ids(mut calls: BTreeMap<usize, ToolCall>) -> BTreeMap<usize, ToolCall> {
+    if calls.values().any(|call| call.id.is_empty()) {
+        let reply = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        for (index, call) in calls.iter_mut().filter(|(_, call)| call.id.is_empty()) {
+            call.id = format!("call_{reply}_{index}");
+        }
+    }
+    calls
+}
 
 /// Whether the protocol's closing event arrived and it emitted the end.
 pub(crate) enum Flow {

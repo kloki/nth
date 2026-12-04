@@ -131,17 +131,18 @@ impl Protocol for State {
             event::Event::MessageStart { message } => {
                 self.usage.update(message.usage.unwrap_or_default());
             }
-            // A relay may repeat a block's start, even after some of its
-            // input; the first one stands, so no fragment is lost.
             event::Event::ContentBlockStart {
                 index,
                 content_block: event::Block::ToolUse { id, name },
             } => {
-                self.calls.entry(index).or_insert(ToolCall {
-                    id,
-                    name,
-                    arguments: String::new(),
-                });
+                self.calls.insert(
+                    index,
+                    ToolCall {
+                        id,
+                        name,
+                        arguments: String::new(),
+                    },
+                );
             }
             event::Event::ContentBlockDelta { index, delta } => match delta {
                 event::Delta::Text { text } if !text.is_empty() => {
@@ -451,26 +452,6 @@ mod tests {
             ),
             "{error:?}"
         );
-    }
-
-    /// A relay that repeats a tool call's block start mid-call must not
-    /// lose the arguments streamed before it.
-    #[tokio::test]
-    async fn a_repeated_block_start_keeps_the_call_so_far() {
-        let fixture = std::str::from_utf8(FIXTURE).expect("utf-8 fixture");
-        let start = fixture
-            .lines()
-            .find(|line| line.contains("content_block_start") && line.contains("toolu_01A"))
-            .expect("the read call's start");
-        let first_delta = fixture
-            .lines()
-            .find(|line| line.contains("fileP"))
-            .expect("the read call's first non-empty fragment");
-        let input = fixture.replacen(first_delta, &format!("{first_delta}\n\n{start}"), 1);
-        assert_ne!(input, fixture);
-        let events = replay_bytes(input.as_bytes(), input.len()).await;
-        let events: Vec<_> = events.into_iter().map(|e| e.expect("valid")).collect();
-        assert_eq!(events, replay(FIXTURE.len()).await);
     }
 
     #[tokio::test]

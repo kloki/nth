@@ -159,7 +159,8 @@ impl Protocol for State {
             }
             event::Event::Completed { response } => {
                 usage(&response, out);
-                let calls = std::mem::take(&mut self.calls);
+                // A gateway may send a call's id as `null`.
+                let calls = stream::with_ids(std::mem::take(&mut self.calls));
                 out.extend(calls.into_values().map(|c| Ok(StreamEvent::ToolCall(c))));
                 return Flow::Done;
             }
@@ -441,6 +442,34 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    /// A call whose id a gateway sent as `null`, or left out, gets one of
+    /// its own, never an empty one the next request is refused for.
+    #[tokio::test]
+    async fn a_call_without_an_id_gets_one() {
+        let input = b"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":null,\"name\":\"read\",\"arguments\":\"{}\"}}\n\n\
+            data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_kept\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n\
+            data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"name\":\"glob\",\"arguments\":\"{}\"}}\n\n\
+            data: {\"type\":\"response.completed\",\"response\":{}}\n\n";
+        let events = replay_bytes(input, input.len()).await;
+        let ids: Vec<String> = events
+            .into_iter()
+            .filter_map(|e| match e.expect("valid") {
+                StreamEvent::ToolCall(call) => Some(call.id),
+                _ => None,
+            })
+            .collect();
+        let [first, kept, third] = ids.as_slice() else {
+            panic!("three calls: {ids:?}");
+        };
+        assert_eq!(kept, "call_kept");
+        let reply = first.strip_suffix("_0").expect("index 0");
+        assert!(
+            reply.starts_with("call_") && reply.len() > "call_".len(),
+            "{first}"
+        );
+        assert_eq!(*third, format!("{reply}_2"));
     }
 
     /// Gateways send frames without a `type` as keep-alives, and some

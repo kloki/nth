@@ -156,21 +156,11 @@ impl Protocol for State {
             }
             _ => {}
         }
-        // Some servers send no id. The result has to name its call, a
-        // server that checks ids refuses an empty one, and Anthropic refuses
-        // one the history already holds should the session switch to Claude,
-        // so the reply gets a random part shared by its calls and each call
-        // its place in the reply.
-        let reply = calls
-            .values()
-            .any(|call| call.id.is_empty())
-            .then(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
-        out.extend(calls.into_iter().map(|(index, mut call)| {
-            if let Some(reply) = reply.as_deref().filter(|_| call.id.is_empty()) {
-                call.id = format!("call_{reply}_{index}");
-            }
-            Ok(StreamEvent::ToolCall(call))
-        }));
+        out.extend(
+            stream::with_ids(calls)
+                .into_values()
+                .map(|call| Ok(StreamEvent::ToolCall(call))),
+        );
     }
 }
 
