@@ -4,7 +4,10 @@
 use std::{borrow::Cow, time::Duration};
 
 use futures::{StreamExt, stream::BoxStream};
-use nth_protocol::{AssistantMessage, BoxError, Event, Request, StreamEvent, ToolSpec, Usage};
+use nth_protocol::{
+    AssistantMessage, BoxError, Event, Provider, Request, StreamEvent, ToolSpec, Usage,
+};
+use tokio::time::Instant;
 
 use super::{Turn, emit, max_steps_messages};
 use crate::compaction::effective;
@@ -19,6 +22,11 @@ const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 /// How many times one request may be retried before giving up.
 const RETRY_MAX_ATTEMPTS: u32 = 5;
 
+/// How long one request keeps retrying a host this machine cannot reach,
+/// from the first such failure, apart from `RETRY_MAX_ATTEMPTS`: a dropped
+/// VPN or a router restarting outlasts the general budget's minute.
+const UNREACHABLE_WINDOW: Duration = Duration::from_secs(60 * 60);
+
 /// A server asking to wait longer than this is not retried: the error shows
 /// right away rather than an unexplained stall.
 const RETRY_MAX_AFTER: Duration = Duration::from_secs(60);
@@ -32,30 +40,25 @@ pub(crate) enum Stop {
 }
 
 impl Turn<'_> {
-    /// One step's request, retried on a transient provider error with
-    /// backoff: 2 s, doubling, at most `RETRY_MAX_DELAY`, or the server's
-    /// `Retry-After` when it gave one no longer than `RETRY_MAX_AFTER`. The
-    /// retry is announced as an [`Event::Retry`], and cancelling during the
-    /// wait ends the step. A failure — opening the stream or in the middle
-    /// of it — retries the whole attempt, so the reply starts over and the
-    /// partial one is never saved.
+    /// One step's request, retried on a transient provider error as
+    /// [`Retries`] decides. The retry is announced as an [`Event::Retry`],
+    /// and cancelling during the wait ends the step. A failure — opening
+    /// the stream or in the middle of it — retries the whole attempt, so
+    /// the reply starts over and the partial one is never saved.
     pub(super) async fn stream_step(
         &mut self,
         last: bool,
         specs: &[ToolSpec],
         last_usage: &mut Option<Usage>,
     ) -> Result<AssistantMessage, Stop> {
-        let mut attempt = 0;
+        let mut retries = Retries::default();
         loop {
-            attempt += 1;
             let error = match self.stream_attempt(last, specs, last_usage).await {
                 Err(Stop::Failed(error)) => error,
                 done => return done,
             };
-            let Some(delay) = self.retry_delay(&error, attempt) else {
-                return Err(Stop::Failed(error));
-            };
-            if !self.wait_to_retry(attempt, delay).await {
+            let retry = retries.next(self.provider, error).map_err(Stop::Failed)?;
+            if !self.wait_to_retry(retry).await {
                 return Err(Stop::Cancelled(AssistantMessage::default()));
             }
         }
@@ -117,22 +120,16 @@ impl Turn<'_> {
         Ok(reply)
     }
 
-    /// How long to wait before retrying `error` as the `attempt`-th try,
-    /// when the provider says a retry can help; `None` when it cannot, or
-    /// when its `Retry-After` is longer than `RETRY_MAX_AFTER` (the error
-    /// shows right away rather than an unexplained stall).
-    pub(crate) fn retry_delay(&self, error: &BoxError, attempt: u32) -> Option<Duration> {
-        self.provider
-            .retry(error)
-            .filter(|_| attempt <= RETRY_MAX_ATTEMPTS)
-            .map(|retry| retry.after.unwrap_or_else(|| backoff(attempt)))
-            .filter(|delay| *delay <= RETRY_MAX_AFTER)
-    }
-
-    /// Announces a retry and waits out its delay; `false` when cancelled
+    /// Announces `retry` and waits out its delay; `false` when cancelled
     /// during the wait, which ends the caller's request.
-    pub(crate) async fn wait_to_retry(&self, attempt: u32, delay: Duration) -> bool {
-        emit(self.events, self.cancel, Event::Retry { attempt, delay }).await;
+    pub(crate) async fn wait_to_retry(&self, retry: Wait) -> bool {
+        let delay = retry.delay;
+        let announced = Event::Retry {
+            attempt: retry.attempt,
+            delay,
+            unreachable: retry.unreachable,
+        };
+        emit(self.events, self.cancel, announced).await;
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => false,
@@ -150,6 +147,89 @@ impl Turn<'_> {
             _ = self.cancel.cancelled() => Err(Stop::Cancelled(AssistantMessage::default())),
             stream = self.provider.stream(request) => stream.map_err(Stop::Failed),
         }
+    }
+}
+
+/// One request's retries so far. A host this machine cannot reach is
+/// retried on a budget of its own, `UNREACHABLE_WINDOW` from the first
+/// such failure, which never spends the general one: a flaky link that
+/// also drops streams keeps its `RETRY_MAX_ATTEMPTS`.
+#[derive(Default)]
+pub(crate) struct Retries {
+    /// Every retry, as [`Event::Retry`] numbers them.
+    attempt: u32,
+    /// Retries on the general budget.
+    general: u32,
+    /// Retries of an unreachable host, and when the first of them failed.
+    unreachable: u32,
+    unreachable_since: Option<Instant>,
+}
+
+/// A host that stayed unreachable for all of `UNREACHABLE_WINDOW`, said as
+/// the network's fault rather than in the HTTP client's words, which stay
+/// behind it as its source.
+#[derive(Debug, thiserror::Error)]
+#[error("Can't reach {host}. Check the network connection.")]
+struct HostUnreachable {
+    host: String,
+    #[source]
+    source: BoxError,
+}
+
+/// A retry [`Retries::next`] allows: which it is, how long to wait first
+/// and the host that could not be reached, when that is why.
+pub(crate) struct Wait {
+    attempt: u32,
+    delay: Duration,
+    unreachable: Option<String>,
+}
+
+impl Retries {
+    /// The retry after `error`, when the provider says one can help:
+    /// backoff from 2 s, doubling, at most `RETRY_MAX_DELAY`. On the
+    /// general budget the server's `Retry-After` replaces it, and one
+    /// longer than `RETRY_MAX_AFTER` is not waited for: the error shows
+    /// right away rather than an unexplained stall. Once the budget it falls
+    /// under is spent, the error the request fails with: `error` itself, or
+    /// for a host that stayed unreachable, one saying so.
+    pub(crate) fn next(
+        &mut self,
+        provider: &dyn Provider,
+        error: BoxError,
+    ) -> Result<Wait, BoxError> {
+        let Some(retry) = provider.retry(&error) else {
+            return Err(error);
+        };
+        let (delay, unreachable) = match provider.unreachable(&error) {
+            Some(host) => {
+                let since = *self.unreachable_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= UNREACHABLE_WINDOW {
+                    return Err(Box::new(HostUnreachable {
+                        host,
+                        source: error,
+                    }));
+                }
+                self.unreachable += 1;
+                (backoff(self.unreachable), Some(host))
+            }
+            None => {
+                self.general += 1;
+                if self.general > RETRY_MAX_ATTEMPTS {
+                    return Err(error);
+                }
+                let delay = retry.after.unwrap_or_else(|| backoff(self.general));
+                (delay, None)
+            }
+        };
+        if delay > RETRY_MAX_AFTER {
+            return Err(error);
+        }
+        self.attempt += 1;
+        Ok(Wait {
+            attempt: self.attempt,
+            delay,
+            unreachable,
+        })
     }
 }
 
@@ -265,7 +345,7 @@ mod tests {
         drop(tx);
         let mut retries = Vec::new();
         while let Some(event) = rx.recv().await {
-            if let Event::Retry { attempt, delay } = event {
+            if let Event::Retry { attempt, delay, .. } = event {
                 retries.push((attempt, delay));
             }
         }
@@ -318,7 +398,7 @@ mod tests {
         while let Some(event) = rx.recv().await {
             match event {
                 Event::TextDelta(text) => deltas.push(text),
-                Event::Retry { attempt, delay } => retries.push((attempt, delay)),
+                Event::Retry { attempt, delay, .. } => retries.push((attempt, delay)),
                 _ => {}
             }
         }
@@ -366,6 +446,90 @@ mod tests {
             retries += usize::from(matches!(event, Event::Retry { .. }));
         }
         assert_eq!(retries, RETRY_MAX_ATTEMPTS as usize);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_host_retries_past_the_general_budget() {
+        // Thirty failures to resolve the host, some thirteen minutes, far
+        // past the general budget; then it answers.
+        let outage = 30;
+        let mut script = vec![Reply::Refused(Failure::Unreachable); outage];
+        script.push(Reply::Events(vec![StreamEvent::TextDelta("done".into())]));
+        let provider = Scripted::script(script);
+        let ctx = ToolContext::new(".".into());
+        let mut messages = vec![Message::User("go".into())];
+
+        let (result, events) = turn(&provider, &[], &ctx, &mut messages).await;
+
+        assert!(result.is_ok(), "the outage passed");
+        assert_eq!(provider.requests(), outage + 1);
+        let retries: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Retry {
+                    attempt,
+                    delay,
+                    unreachable,
+                } => Some((*attempt, delay.as_secs(), unreachable.as_deref())),
+                _ => None,
+            })
+            .collect();
+        let host = Some(UNREACHABLE_HOST);
+        // The gaps grow from 2 s and level off at 30 s.
+        assert_eq!(
+            retries[..5],
+            [
+                (1, 2, host),
+                (2, 4, host),
+                (3, 8, host),
+                (4, 16, host),
+                (5, 30, host)
+            ]
+        );
+        assert_eq!(retries[outage - 1], (outage as u32, 30, host));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_host_gives_up_after_an_hour() {
+        let provider = Scripted::always(Reply::Refused(Failure::Unreachable));
+        let ctx = ToolContext::new(".".into());
+        let mut messages = vec![Message::User("go".into())];
+        let started = tokio::time::Instant::now();
+
+        let (result, _) = turn(&provider, &[], &ctx, &mut messages).await;
+
+        let Err(Error::Provider(error)) = result else {
+            panic!("expected a provider error, got {result:?}");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("Can't reach {UNREACHABLE_HOST}. Check the network connection.")
+        );
+        let source =
+            std::error::Error::source(error.as_ref()).expect("the client's error behind it");
+        assert!(source.is::<Unreachable>(), "{source:?}");
+        let waited = started.elapsed();
+        assert!(
+            waited >= UNREACHABLE_WINDOW && waited < UNREACHABLE_WINDOW + RETRY_MAX_DELAY,
+            "{waited:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_leaves_the_general_budget_whole() {
+        let mut script = vec![Reply::Refused(Failure::Unreachable); 10];
+        script.extend(vec![
+            Reply::Refused(Failure::Temporary);
+            RETRY_MAX_ATTEMPTS as usize
+        ]);
+        script.push(Reply::Events(vec![StreamEvent::TextDelta("done".into())]));
+        let provider = Scripted::script(script);
+        let ctx = ToolContext::new(".".into());
+        let mut messages = vec![Message::User("go".into())];
+
+        let (result, _) = turn(&provider, &[], &ctx, &mut messages).await;
+
+        assert!(result.is_ok(), "the general retries were not spent");
     }
 
     #[tokio::test]

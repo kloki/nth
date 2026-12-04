@@ -9,7 +9,7 @@ use nth_protocol::{
 };
 
 use crate::{
-    agent_loop::{Error, Stop, Turn, emit},
+    agent_loop::{Error, Retries, Stop, Turn, emit},
     compaction::{self, SHRINK_STEPS},
 };
 
@@ -132,9 +132,8 @@ impl Turn<'_> {
     async fn request_summary(&mut self, prompt: &str) -> Result<String, Error> {
         let messages = [Message::User(prompt.to_string())];
         let request = self.route.request(&messages, &[]);
-        let mut attempt = 0;
+        let mut retries = Retries::default();
         loop {
-            attempt += 1;
             let error = match self.summary_attempt(request).await {
                 Err(Stop::Failed(error)) => error,
                 Err(Stop::Cancelled(_)) => return Err(Error::Interrupted),
@@ -146,10 +145,11 @@ impl Turn<'_> {
             if error.downcast_ref::<ContextOverflow>().is_some() {
                 return Err(Error::TooBigToCompact);
             }
-            let Some(delay) = self.retry_delay(&error, attempt) else {
-                return Err(self.request_failed(error));
+            let retry = match retries.next(self.provider, error) {
+                Ok(retry) => retry,
+                Err(error) => return Err(self.request_failed(error)),
             };
-            if !self.wait_to_retry(attempt, delay).await {
+            if !self.wait_to_retry(retry).await {
                 return Err(Error::Interrupted);
             }
         }
@@ -901,7 +901,7 @@ mod tests {
         drop(tx);
         let mut retries = Vec::new();
         while let Some(event) = rx.recv().await {
-            if let Event::Retry { attempt, delay } = event {
+            if let Event::Retry { attempt, delay, .. } = event {
                 retries.push((attempt, delay));
             }
         }

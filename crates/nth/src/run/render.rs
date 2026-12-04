@@ -61,12 +61,14 @@ impl Printer {
                     first.red()
                 );
             }
-            Event::Retry { attempt, delay } => {
+            Event::Retry {
+                attempt,
+                delay,
+                unreachable,
+            } => {
                 self.break_line();
-                eprintln!(
-                    "{}",
-                    format!("{} {}", icons().retry, retry_label(*attempt, *delay)).yellow()
-                );
+                let label = retry_label(*attempt, *delay, unreachable.as_deref());
+                eprintln!("{}", format!("{} {label}", icons().retry).yellow());
             }
             // Later calls are summarised relative to where they now run.
             Event::Moved(cwd) => {
@@ -194,6 +196,7 @@ mod tests {
             printer.event(&Event::Retry {
                 attempt: 2,
                 delay: Duration::from_millis(1500),
+                unreachable: Some("api.example.com".into()),
             });
             printer.event(&Event::ReasoningDelta("last thought".into()));
             printer.finish();
@@ -215,7 +218,10 @@ mod tests {
             stderr.contains("failed first") && !stderr.contains("failed second"),
             "{stderr:?}"
         );
-        assert!(stderr.contains("retrying in 2s · attempt 2"), "{stderr:?}");
+        assert!(
+            stderr.contains("can't reach api.example.com · retrying in 2s · attempt 2"),
+            "{stderr:?}"
+        );
         assert!(stderr.ends_with("last thought\n"), "{stderr:?}");
         assert!(
             !stderr.contains("hidden output") && !stderr.contains("hidden result"),

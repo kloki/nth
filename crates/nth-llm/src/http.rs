@@ -108,6 +108,45 @@ pub(crate) fn retryable(error: &reqwest::Error) -> bool {
     error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
 }
 
+/// The host `error` says this machine has no network path to: its name
+/// did not resolve, or the system has no route or interface to it. A
+/// refused connection is not one: something answered, so it is the
+/// server's state, retried on the general budget.
+pub(crate) fn unreachable(error: &reqwest::Error) -> Option<String> {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    let found = std::iter::from_fn(|| {
+        let current = cause?;
+        cause = current.source();
+        Some(current)
+    })
+    .any(no_path);
+    found.then(|| {
+        error
+            .url()
+            .and_then(|url| url.host_str())
+            .unwrap_or("the provider")
+            .to_string()
+    })
+}
+
+/// Whether one link of an error's chain says there is no network path:
+/// hyper's connector names every resolver failure `dns error` (the system
+/// resolver's or reqwest's own), and the system reports a missing route or
+/// interface as these kinds. hyper-util exposes no type for the former, so
+/// it is matched on its `Display` text, which
+/// `a_name_that_does_not_resolve_is_unreachable` guards against a release
+/// that rewords it.
+fn no_path(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind;
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        return matches!(
+            io.kind(),
+            ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::NetworkDown
+        );
+    }
+    error.to_string() == "dns error"
+}
+
 /// How providers phrase a refusal as the input being too long, lowercased:
 /// OpenAI's `context_length_exceeded`, Anthropic's `prompt is too long`,
 /// Gemini's `exceeds the maximum`, and the rest of the family. Every phrase
@@ -310,8 +349,67 @@ pub(crate) fn error_codes(value: &serde_json::Value) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A resolver that never finds a host, as when the network is gone.
+    struct NoDns;
+
+    impl reqwest::dns::Resolve for NoDns {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(async { Err("failed to lookup address information".into()) })
+        }
+    }
+
+    /// What a request to `api.example.com` fails with when no name
+    /// resolves, without asking the real resolver.
+    pub(crate) async fn unresolved() -> reqwest::Error {
+        reqwest::Client::builder()
+            .dns_resolver(std::sync::Arc::new(NoDns))
+            .build()
+            .expect("client")
+            .get("https://api.example.com/v1/chat")
+            .send()
+            .await
+            .expect_err("nothing resolves")
+    }
+
+    #[tokio::test]
+    async fn a_name_that_does_not_resolve_is_unreachable() {
+        assert_eq!(
+            unreachable(&unresolved().await).as_deref(),
+            Some("api.example.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_not_unreachable() {
+        // A port nothing listens on any more: the host answers, with a refusal.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        let error = reqwest::Client::new()
+            .get(format!("http://{address}/"))
+            .send()
+            .await
+            .expect_err("refused");
+        assert!(error.is_connect(), "{error:?}");
+        assert_eq!(unreachable(&error), None);
+    }
+
+    #[test]
+    fn no_route_or_interface_is_no_path() {
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkDown,
+        ] {
+            assert!(no_path(&Error::from(kind)), "{kind:?}");
+        }
+        assert!(!no_path(&Error::from(ErrorKind::ConnectionRefused)));
+        assert!(!no_path(&Error::from(ErrorKind::TimedOut)));
+    }
 
     #[test]
     fn retry_after_reads_seconds_or_milliseconds() {

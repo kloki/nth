@@ -309,10 +309,12 @@ The chat tab is the transcript, which scrolls. While scrolled up, a grey scrollb
 | Tool call    | cyan  | The tool's icon, name in cyan, summary in dim; one line   |
 | Turn summary | none  | `∎ model · N tool calls · 14.2s`, dim, after a blank line |
 | Interrupted  | none  | `⏹ interrupted · 3.0s` in yellow, after a blank line      |
+| Retry        | none  | `⟳ retrying in 2s · attempt 1`, dim, the icon yellow      |
 | Error        | red   | `✗ message` in red                                        |
 
-- **Tool icon.** Each tool has its own icon, so calls are told apart at a glance: `≡` read, `>` write, `±` edit, `Δ` apply_patch, `$` bash, `*` glob, `/` grep, `↓` webfetch, `?` websearch and question, `✦` skill, `▣` panel, and `•` for any other. There is no success mark: the icon is dim while the call runs and cyan once it is done. A failed call turns its icon and name red and shows the error's first line. The error and any output under the row lose their terminal escapes (colours, links, cursor moves) before they are drawn, since a program's coloured stderr can end up in either.
+- **Tool icon.** Each tool has its own icon, so calls are told apart at a glance: `≡` read, `>` write, `±` edit, `Δ` apply_patch, `$` bash, `*` glob, `/` grep, `↓` webfetch, `?` websearch and question, `✦` skill, `▣` panel, and `•` for any other. There is no success mark: the icon is dim while the call runs and cyan once it is done. A failed call turns its icon and name red and shows the error's first line. The error and any output under the row lose their terminal escapes (colours, links, cursor moves) before they are drawn, since a program's coloured stderr can end up in either. A bash command stopped before its exit (Esc, its timeout) shows why on its row and keeps what it printed under it, also in a resumed session.
 - **Tool summary.** read and write show the path relative to the working directory. bash shows the command itself, not the model's description of it. skill shows the skill's name. question shows the questions' headers. A multi-line command shows its first line followed by `…`.
+- **Retry.** A provider error that a new attempt may fix shows as its own row, and the retried answer starts a fresh block under it. When this machine cannot reach the provider's host (its name does not resolve, or there is no route to it), the row names it first, `⟳ can't reach api.openai.com · retrying in 30s · attempt 12`, and nth keeps retrying for up to an hour, every 30 s at most, where other errors give up after five attempts.
 - **Turn summary.** `∎` closes the turn, as `∴` opens its thinking, and stays dim. The blank line above separates the summary from the last entry of the turn.
 
 **Tool output**

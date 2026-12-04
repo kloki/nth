@@ -62,3 +62,24 @@ async fn esc_stops_a_running_command() {
         Some(Entry::Interrupted { .. })
     ));
 }
+
+#[tokio::test]
+async fn esc_keeps_what_a_running_command_printed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = shell_app(dir.path());
+    command(&mut app, "echo one; touch printed; sleep 30");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !dir.path().join("printed").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the command printed");
+
+    app.apply(crate::app::keys::Action::Interrupt);
+    end(&mut app).await;
+
+    let session = app.session.as_ref().expect("session came back");
+    let reason = session.messages.last().and_then(failure_reason);
+    assert_eq!(reason, Some(format!("{INTERRUPTED}\n\none\n").as_str()));
+}

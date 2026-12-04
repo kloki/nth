@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use nth_protocol::{
-    Event, INTERRUPTED, Message, OutputSink, Tool, ToolCall, ToolContext, timed_out,
+    Event, INTERRUPTED, Message, OutputSink, Tool, ToolCall, ToolContext, ToolResult, timed_out,
     tool_names::UNTIMED,
 };
 use tokio::sync::mpsc;
@@ -12,15 +12,24 @@ use tokio_util::sync::CancellationToken;
 
 use super::{emit, repair::repair};
 
+/// How long a call that heeds the cancel (`ToolContext::cancel`) has to
+/// answer for itself once the turn is cancelled, before it is dropped as
+/// any other is. bash needs a moment to kill its command and take what is
+/// left in the pipe.
+const GRACE: Duration = Duration::from_secs(2);
+
 /// Runs `call` on `tool`, announcing it with [`Event::ToolStarted`] and
 /// [`Event::ToolFinished`] and streaming its output in between, and answers
 /// it: the tool's text, or why it failed, with the images it showed. No
 /// `tool` means the model named one that does not exist. Cancelling
 /// `cancel` stops the tool and fails the call with [`INTERRUPTED`],
 /// finished event included, so a front-end that keeps up sees every started
-/// call end; one whose channel is full misses it (see [`emit`]). A call
-/// still running after `ctx.tool_timeout` is stopped the same way and fails
-/// as [`timed_out`], unless the tool is one of [`UNTIMED`].
+/// call end; one whose channel is full misses it (see [`emit`]). A tool
+/// that awaits the cancel itself (`ToolContext::cancel`) answers instead,
+/// given up to [`GRACE`] to do so, as bash does with what its command
+/// printed. A call still running after `ctx.tool_timeout` is stopped the
+/// same way and fails as [`timed_out`], unless the tool is one of
+/// [`UNTIMED`].
 pub(crate) async fn run_call(
     tool: Option<&dyn Tool>,
     ctx: &ToolContext,
@@ -40,6 +49,7 @@ pub(crate) async fn run_call(
     let ctx = ctx.for_call(
         call.id.clone(),
         OutputSink::new(events.clone(), call.id.clone()),
+        cancel,
     );
     let run = async {
         match tool {
@@ -50,11 +60,11 @@ pub(crate) async fn run_call(
             },
         }
     };
+    tokio::pin!(run);
     let result = tokio::select! {
         biased;
-        // Dropping the tool's future stops it; bash kills its process group.
-        _ = cancel.cancelled() => Err(INTERRUPTED.to_string()),
-        result = run => result,
+        _ = cancel.cancelled() => settle(run, &ctx).await,
+        result = &mut run => result,
         // After the tool, so a result ready as the ceiling passes is kept.
         ceiling = deadline(ceiling) => Err(timed_out(ceiling)),
     };
@@ -114,6 +124,19 @@ pub(crate) async fn answer_unrun(
         .iter()
         .map(|call| Message::tool_failed(call.id.clone(), reason))
         .collect()
+}
+
+/// What a call cancelled while `run` was under way answers: the tool's own
+/// result when it heeds the cancel and settles within [`GRACE`], else
+/// [`INTERRUPTED`]. Dropping the tool's future stops it; bash kills its
+/// process group.
+async fn settle(run: impl Future<Output = ToolResult>, ctx: &ToolContext) -> ToolResult {
+    if !ctx.cancel.heeded() {
+        return Err(INTERRUPTED.to_string());
+    }
+    tokio::time::timeout(GRACE, run)
+        .await
+        .unwrap_or_else(|_| Err(INTERRUPTED.to_string()))
 }
 
 /// Resolves with `ceiling` once it has passed; never without one.
@@ -191,6 +214,78 @@ mod tests {
         ) -> BoxFuture<'a, ToolResult> {
             std::future::pending().boxed()
         }
+    }
+
+    /// Streams a line, then waits for the cancel and answers with what it
+    /// streamed, as bash does; or, as `stubborn`, keeps working past it.
+    struct Heeds {
+        stubborn: bool,
+    }
+
+    impl Tool for Heeds {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "heeds",
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            }
+        }
+
+        fn call<'a>(
+            &'a self,
+            _: serde_json::Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, ToolResult> {
+            async move {
+                ctx.output.send("one\n".into()).await;
+                ctx.cancel.requested().await;
+                if self.stubborn {
+                    std::future::pending::<()>().await;
+                }
+                Err(format!("{INTERRUPTED}\n\none\n"))
+            }
+            .boxed()
+        }
+    }
+
+    /// Runs `tool`'s call `1` and cancels it once it has streamed output.
+    async fn cancelled_once_it_streams(tool: &dyn Tool) -> Message {
+        let raw = call("1", tool.spec().name, "");
+        let (tx, mut rx) = mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let ctx = ToolContext::new(".".into());
+        let run = run_call(Some(tool), &ctx, &raw, &tx, &cancel);
+        let interrupt = async {
+            while let Some(event) = rx.recv().await {
+                if matches!(event, Event::ToolOutput { .. }) {
+                    cancel.cancel();
+                    break;
+                }
+            }
+            // Keeps the channel drained while the call settles.
+            while rx.recv().await.is_some() {}
+        };
+        tokio::select! {
+            answer = run => answer,
+            () = interrupt => unreachable!("the call holds the sender"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tool_that_heeds_the_cancel_answers_for_itself() {
+        let answer = cancelled_once_it_streams(&Heeds { stubborn: false }).await;
+        assert_eq!(
+            answer,
+            Message::tool_failed("1", &format!("{INTERRUPTED}\n\none\n"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tool_that_does_not_settle_in_the_grace_is_dropped() {
+        let started = tokio::time::Instant::now();
+        let answer = cancelled_once_it_streams(&Heeds { stubborn: true }).await;
+        assert_eq!(answer, Message::tool_failed("1", INTERRUPTED));
+        assert_eq!(started.elapsed(), GRACE);
     }
 
     /// Asks one question and returns the first label you picked, under the

@@ -251,13 +251,20 @@ fn render(entry: &Entry, cwd: &std::path::Path, width: u16, settings: ChatSettin
         Entry::Answer(text) => {
             return barred_markdown(text, width, Style::new().fg(Color::Blue));
         }
-        Entry::Retry { attempt, delay } => vec![Line::from(vec![
+        Entry::Retry {
+            attempt,
+            delay,
+            unreachable,
+        } => vec![Line::from(vec![
             Span::raw(INDENT),
             Span::styled(
                 format!("{} ", icons().retry),
                 Style::new().fg(Color::Yellow),
             ),
-            Span::styled(nth_protocol::retry_label(*attempt, *delay), dim),
+            Span::styled(
+                nth_protocol::retry_label(*attempt, *delay, unreachable.as_deref()),
+                dim,
+            ),
         ])],
         Entry::TurnError(e) => {
             let red = Style::new().fg(Color::Red);

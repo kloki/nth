@@ -198,6 +198,10 @@ impl Provider for Providers {
         stream::retry_boxed(error)
     }
 
+    fn unreachable(&self, error: &BoxError) -> Option<String> {
+        stream::unreachable_boxed(error)
+    }
+
     fn qualify(&self, model: &str) -> String {
         Providers::qualify(self, model)
     }

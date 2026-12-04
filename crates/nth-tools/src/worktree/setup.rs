@@ -54,13 +54,17 @@ async fn run_for(root: &Path, worktree: &Path, session: &str, timeout: Duration)
         return Some(format!("Could not run {name}: its stdout is not piped"));
     };
     let mut kept = Ends::new(output::MAX_CHARS);
-    let outcome = process::run_to_exit(&mut child, &mut stdout, Some(timeout), &mut kept).await;
+    // Nothing stops it but its timeout: entering a worktree waits for it.
+    let stop = std::future::pending();
+    let outcome =
+        process::run_to_exit(&mut child, &mut stdout, Some(timeout), stop, &mut kept).await;
     let outcome = match outcome {
         Outcome::Exited(status) => match status.code() {
             Some(code) => format!("exit {code}"),
             None => "killed by signal".to_string(),
         },
         Outcome::TimedOut => format!("timed out after {timeout:?} and was killed"),
+        Outcome::Stopped => "stopped and was killed".to_string(),
         Outcome::Failed(e) => format!("failed: {e}"),
     };
     let out = kept.text();

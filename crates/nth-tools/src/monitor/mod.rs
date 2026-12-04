@@ -149,7 +149,8 @@ async fn open_log(path: &Path) -> std::io::Result<File> {
 /// Runs until the command exits, the timeout, a stop, a flood or the
 /// front-end leaving, and reports how it ended. Everything the command
 /// started dies with it unless it exited by itself: then, as with bash,
-/// what it put in the background lives on. `input` is the command's stdin
+/// what it put in the background lives on if it succeeded, and is ended
+/// (`process::end_group`) if it failed. `input` is the command's stdin
 /// and the model's writes to it, for a command started with it open.
 async fn watch(
     monitors: Monitors,
@@ -212,6 +213,7 @@ async fn watch(
             // Waits for bash rather than for its pipes to close, which
             // processes it put in the background can delay forever.
             status = child.wait() => {
+                let failed = !status.as_ref().is_ok_and(std::process::ExitStatus::success);
                 let status = status.ok().map(end_of);
                 let drained = tokio::time::timeout(DRAIN, async {
                     // Written before the command's last output, which may
@@ -228,9 +230,11 @@ async fn watch(
                     None
                 });
                 let drained_end = drained.await.ok().flatten();
-                // Reaped, so the group is no longer ours to kill: its pid
-                // may be reused, and what is left in it was meant to
-                // outlive the command.
+                // What a command that succeeded left in the background was
+                // meant to outlive it; a failed one's goes, as bash's does.
+                if failed && let Some(pid) = abandoned.0 {
+                    process::end_group(pid).await;
+                }
                 abandoned.0 = None;
                 break drained_end
                     .unwrap_or(status.unwrap_or(MonitorEnd::Exited(None)));
@@ -772,6 +776,19 @@ mod tests {
         // the test.
         let _ = std::process::Command::new("kill").arg(pid).status();
         assert!(alive, "the background sleep {pid} died with the monitor");
+    }
+
+    #[tokio::test]
+    async fn a_failed_commands_background_processes_end_with_it() {
+        let mut f = fixture();
+        let pid_file = f.dir.path().join("pid");
+        let command = format!("sleep 30 & echo $! > {}; exit 1", pid_file.display());
+        start(&f.ctx, &command, 10_000).await.expect("starts");
+        let seen = until_ended(&mut f.events).await;
+        assert_eq!(end(&seen), (MonitorEnd::Exited(Some(1)), 0));
+
+        let pid = std::fs::read_to_string(&pid_file).expect("pid");
+        crate::process::tests::assert_process_gone(&pid).await;
     }
 
     #[tokio::test]

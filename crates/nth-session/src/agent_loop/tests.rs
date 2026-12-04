@@ -43,6 +43,9 @@ pub(crate) enum Failure {
     Temporary,
     /// A failure no retry helps, as from a provider that is down.
     Down,
+    /// The provider's host cannot be reached, as when its name does not
+    /// resolve: retried, on the budget for that.
+    Unreachable,
 }
 
 impl Failure {
@@ -51,6 +54,7 @@ impl Failure {
             Failure::Overflow => Box::new(ContextOverflow),
             Failure::Temporary => Box::new(Temporary),
             Failure::Down => "connection refused".into(),
+            Failure::Unreachable => Box::new(Unreachable),
         }
     }
 }
@@ -59,6 +63,14 @@ impl Failure {
 #[derive(Debug, thiserror::Error)]
 #[error("temporary failure")]
 pub(crate) struct Temporary;
+
+/// A failure to reach [`UNREACHABLE_HOST`].
+#[derive(Debug, thiserror::Error)]
+#[error("dns error")]
+pub(crate) struct Unreachable;
+
+/// The host a [`Failure::Unreachable`] cannot reach.
+pub(crate) const UNREACHABLE_HOST: &str = "api.example.com";
 
 /// What a [`Scripted`] provider answers one request with.
 #[derive(Debug, Clone)]
@@ -183,9 +195,18 @@ impl Provider for Scripted {
     }
 
     fn retry(&self, error: &BoxError) -> Option<Retry> {
+        if error.is::<Unreachable>() {
+            return Some(Retry { after: None });
+        }
         error.downcast_ref::<Temporary>().map(|_| Retry {
             after: self.retry_after,
         })
+    }
+
+    fn unreachable(&self, error: &BoxError) -> Option<String> {
+        error
+            .is::<Unreachable>()
+            .then(|| UNREACHABLE_HOST.to_string())
     }
 }
 
