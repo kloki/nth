@@ -80,9 +80,8 @@ fn arguments(body: &str, args: &str) -> String {
             rest = after;
             continue;
         }
-        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        match after[..digits].parse::<usize>() {
-            Ok(n) if n > 0 => {
+        match placeholder(after) {
+            Some((n, digits)) => {
                 let value = match n == highest {
                     true => words.get(n - 1..).map(|w| w.join(" ")),
                     false => words.get(n - 1).cloned(),
@@ -90,7 +89,7 @@ fn arguments(body: &str, args: &str) -> String {
                 out.push_str(&value.unwrap_or_default());
                 rest = &after[digits..];
             }
-            _ => {
+            None => {
                 out.push('$');
                 rest = after;
             }
@@ -102,10 +101,20 @@ fn arguments(body: &str, args: &str) -> String {
 
 /// The numbers of the `$N` placeholders in `body`.
 fn placeholders(body: &str) -> impl Iterator<Item = usize> + '_ {
-    body.split('$').skip(1).filter_map(|after| {
-        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        after[..digits].parse().ok().filter(|&n| n > 0)
-    })
+    body.split('$')
+        .skip(1)
+        .filter_map(|after| placeholder(after).map(|(n, _)| n))
+}
+
+/// The number of the `$N` placeholder that `after` (the text following a
+/// `$`) starts with, and how many digits it takes. As in opencode, a
+/// number never starts with 0, so `$0` and `$01` stay as written.
+fn placeholder(after: &str) -> Option<(usize, usize)> {
+    if after.starts_with('0') {
+        return None;
+    }
+    let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    Some((after[..digits].parse().ok()?, digits))
 }
 
 /// Splits like a shell: on whitespace, with quotes holding words together.
@@ -240,6 +249,7 @@ mod tests {
             arguments("Costs $ 5, $0.", "a"),
             "Costs $ 5, $0.\n\nARGUMENTS: a"
         );
+        assert_eq!(arguments("Fix $01 and $1.", "a"), "Fix $01 and a.");
     }
 
     #[test]
@@ -251,6 +261,9 @@ mod tests {
 
     #[test]
     fn placeholders_in_the_arguments_go_in_as_typed() {
+        // The first already held when `$ARGUMENTS` was filled in last,
+        // since `str::replace` does not rescan what it put in; the second,
+        // a `$N` bringing in a typed `$ARGUMENTS`, is what pins one pass.
         assert_eq!(
             arguments("Run $ARGUMENTS.", "a $ARGUMENTS b"),
             "Run a $ARGUMENTS b."

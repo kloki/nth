@@ -591,11 +591,17 @@ mod tests {
              Its answer reaches you as a notice when it is done; carry on with other work or answer meanwhile. \
              Send it follow-ups with task_id 1."
         );
-        let spec = task.spec();
+    }
+
+    #[test]
+    fn the_spec_offers_follow_ups_and_discourages_only_proactive_checks() {
+        let spec = task(Vec::new(), Subagents::default(), Inbox::default()).spec();
+
         assert!(
             spec.description
                 .contains("proactively check on its progress")
         );
+        assert!(!spec.description.contains("final and only message"));
         assert!(
             !spec
                 .parameters
