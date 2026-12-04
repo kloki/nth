@@ -8,7 +8,7 @@ use nth_icons::icons;
 use nth_protocol::{MonitorId, Panel, StoppedBy};
 use nth_session::subagent::SubagentId;
 
-use super::{App, input::Input};
+use super::App;
 use crate::{
     file::{FileId, FileView},
     monitor::MonitorView,
@@ -365,8 +365,9 @@ impl App {
     /// you have seen.
     pub(super) fn tab_state(&self, tab: Tab) -> TabState {
         match tab {
-            // A question stops the turn until you answer, so it comes first.
-            Tab::Chat if matches!(self.input, Input::Question(_)) => TabState::NeedsYou,
+            // A question stops the turn until you answer, so it comes first,
+            // and shows even while it waits behind another panel.
+            Tab::Chat if self.asking() => TabState::NeedsYou,
             Tab::Chat if self.is_busy() => TabState::Working,
             Tab::Chat => self.last_turn,
             Tab::Context | Tab::Diagnostics | Tab::Usage | Tab::File(_) | Tab::Keymaps => {
