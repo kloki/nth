@@ -132,7 +132,10 @@ pub(crate) fn unreachable(error: &reqwest::Error) -> Option<String> {
 /// Whether one link of an error's chain says there is no network path:
 /// hyper's connector names every resolver failure `dns error` (the system
 /// resolver's or reqwest's own), and the system reports a missing route or
-/// interface as these kinds.
+/// interface as these kinds. hyper-util exposes no type for the former, so
+/// it is matched on its `Display` text, which
+/// `a_name_that_does_not_resolve_is_unreachable` guards against a release
+/// that rewords it.
 fn no_path(error: &(dyn std::error::Error + 'static)) -> bool {
     use std::io::ErrorKind;
     if let Some(io) = error.downcast_ref::<std::io::Error>() {

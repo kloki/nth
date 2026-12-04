@@ -234,24 +234,18 @@ impl Tool for Bash {
                 Outcome::Exited(status) => status,
                 Outcome::TimedOut => {
                     let ms = limit.ms;
-                    out.push_str(&match limit.ceiling {
+                    let reason = match limit.ceiling {
                         true => format!(
-                            "\n\ncommand terminated after {ms} ms, before the session's time limit for one tool call; a larger timeout would be cut the same. If it is expected to take longer, run it in the background with the monitor tool where you have it, or split it into shorter commands."
+                            "command terminated after {ms} ms, before the session's time limit for one tool call; a larger timeout would be cut the same. If it is expected to take longer, run it in the background with the monitor tool where you have it, or split it into shorter commands."
                         ),
                         false => format!(
-                            "\n\ncommand terminated after exceeding timeout {ms} ms. If it is expected to take longer and is not waiting for input, retry with a larger timeout."
+                            "command terminated after exceeding timeout {ms} ms. If it is expected to take longer and is not waiting for input, retry with a larger timeout."
                         ),
-                    });
-                    return Err(out);
+                    };
+                    return Err(failure(&reason, &out));
                 }
-                Outcome::Failed(e) => {
-                    out.push_str(&format!("\n\ncommand killed: {e}"));
-                    return Err(out);
-                }
-                // The reason first: a failure's first line is what the
-                // front-ends show for it.
-                Outcome::Stopped if out.is_empty() => return Err(INTERRUPTED.to_string()),
-                Outcome::Stopped => return Err(format!("{INTERRUPTED}\n\n{out}")),
+                Outcome::Failed(e) => return Err(failure(&format!("command killed: {e}"), &out)),
+                Outcome::Stopped => return Err(failure(INTERRUPTED, &out)),
             };
             let failed = match status.code() {
                 Some(0) => None,
@@ -273,6 +267,17 @@ impl Tool for Bash {
             Ok(out)
         }
         .boxed()
+    }
+}
+
+/// A command that did not run to its exit: why, then what it printed, if
+/// anything, after a blank line. The reason comes first because a failure's
+/// first line is what the front-ends show for it, and a replay splits the
+/// two there to show the output under the row again.
+fn failure(reason: &str, out: &str) -> String {
+    match out.is_empty() {
+        true => reason.to_string(),
+        false => format!("{reason}\n\n{out}"),
     }
 }
 
@@ -680,8 +685,8 @@ mod tests {
             .await;
 
         let out = out.expect_err("the command was stopped");
-        assert!(out.starts_with("early\n"), "{out}");
-        assert!(out.contains("terminated after 1000 ms"), "{out}");
+        assert!(out.starts_with("command terminated after 1000 ms"), "{out}");
+        assert!(out.ends_with("\n\nearly\n"), "{out}");
         assert!(out.contains("the monitor tool"), "{out}");
         assert!(!out.contains("retry with a larger timeout"), "{out}");
     }
@@ -750,7 +755,15 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(out.is_err_and(|e| e.starts_with("early\n") && e.contains("timeout 200 ms")));
+        let out = out.expect_err("timed out");
+        assert!(
+            out.starts_with("command terminated after exceeding timeout 200 ms"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with(" retry with a larger timeout.\n\nearly\n"),
+            "{out}"
+        );
     }
 
     #[tokio::test]

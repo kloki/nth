@@ -57,9 +57,7 @@ impl Turn<'_> {
                 Err(Stop::Failed(error)) => error,
                 done => return done,
             };
-            let Some(retry) = retries.next(self.provider, &error) else {
-                return Err(Stop::Failed(error));
-            };
+            let retry = retries.next(self.provider, error).map_err(Stop::Failed)?;
             if !self.wait_to_retry(retry).await {
                 return Err(Stop::Cancelled(AssistantMessage::default()));
             }
@@ -167,6 +165,17 @@ pub(crate) struct Retries {
     unreachable_since: Option<Instant>,
 }
 
+/// A host that stayed unreachable for all of `UNREACHABLE_WINDOW`, said as
+/// the network's fault rather than in the HTTP client's words, which stay
+/// behind it as its source.
+#[derive(Debug, thiserror::Error)]
+#[error("Can't reach {host}. Check the network connection.")]
+struct HostUnreachable {
+    host: String,
+    #[source]
+    source: BoxError,
+}
+
 /// A retry [`Retries::next`] allows: which it is, how long to wait first
 /// and the host that could not be reached, when that is why.
 pub(crate) struct Wait {
@@ -180,15 +189,25 @@ impl Retries {
     /// backoff from 2 s, doubling, at most `RETRY_MAX_DELAY`. On the
     /// general budget the server's `Retry-After` replaces it, and one
     /// longer than `RETRY_MAX_AFTER` is not waited for: the error shows
-    /// right away rather than an unexplained stall. `None` once the budget
-    /// it falls under is spent.
-    pub(crate) fn next(&mut self, provider: &dyn Provider, error: &BoxError) -> Option<Wait> {
-        let retry = provider.retry(error)?;
-        let (delay, unreachable) = match provider.unreachable(error) {
+    /// right away rather than an unexplained stall. Once the budget it falls
+    /// under is spent, the error the request fails with: `error` itself, or
+    /// for a host that stayed unreachable, one saying so.
+    pub(crate) fn next(
+        &mut self,
+        provider: &dyn Provider,
+        error: BoxError,
+    ) -> Result<Wait, BoxError> {
+        let Some(retry) = provider.retry(&error) else {
+            return Err(error);
+        };
+        let (delay, unreachable) = match provider.unreachable(&error) {
             Some(host) => {
                 let since = *self.unreachable_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= UNREACHABLE_WINDOW {
-                    return None;
+                    return Err(Box::new(HostUnreachable {
+                        host,
+                        source: error,
+                    }));
                 }
                 self.unreachable += 1;
                 (backoff(self.unreachable), Some(host))
@@ -196,17 +215,17 @@ impl Retries {
             None => {
                 self.general += 1;
                 if self.general > RETRY_MAX_ATTEMPTS {
-                    return None;
+                    return Err(error);
                 }
                 let delay = retry.after.unwrap_or_else(|| backoff(self.general));
                 (delay, None)
             }
         };
         if delay > RETRY_MAX_AFTER {
-            return None;
+            return Err(error);
         }
         self.attempt += 1;
-        Some(Wait {
+        Ok(Wait {
             attempt: self.attempt,
             delay,
             unreachable,
@@ -479,7 +498,13 @@ mod tests {
 
         let (result, _) = turn(&provider, &[], &ctx, &mut messages).await;
 
-        assert!(matches!(result, Err(Error::Provider(_))));
+        let Err(Error::Provider(error)) = result else {
+            panic!("expected a provider error, got {result:?}");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("Can't reach {UNREACHABLE_HOST}. Check the network connection.")
+        );
         let waited = started.elapsed();
         assert!(
             waited >= UNREACHABLE_WINDOW && waited < UNREACHABLE_WINDOW + RETRY_MAX_DELAY,

@@ -27,9 +27,9 @@ const GRACE: Duration = Duration::from_secs(2);
 /// call end; one whose channel is full misses it (see [`emit`]). A tool
 /// that awaits the cancel itself (`ToolContext::cancel`) answers instead,
 /// given up to [`GRACE`] to do so, as bash does with what its command
-/// printed. A call
-/// still running after `ctx.tool_timeout` is stopped the same way and fails
-/// as [`timed_out`], unless the tool is one of [`UNTIMED`].
+/// printed. A call still running after `ctx.tool_timeout` is stopped the
+/// same way and fails as [`timed_out`], unless the tool is one of
+/// [`UNTIMED`].
 pub(crate) async fn run_call(
     tool: Option<&dyn Tool>,
     ctx: &ToolContext,

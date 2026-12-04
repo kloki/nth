@@ -79,10 +79,7 @@ mod tests {
         let mut waiting = pin!(cancel.requested());
         assert!(waiting.as_mut().now_or_never().is_none());
         assert!(cancel.heeded());
-        assert!(
-            !cancel.clone().heeded() || cancel.heeded(),
-            "clones share it"
-        );
+        assert!(cancel.clone().heeded(), "a clone is the same call's");
         assert!(
             !Cancel::new(token.clone()).heeded(),
             "another call's is its own"

@@ -145,8 +145,9 @@ impl Turn<'_> {
             if error.downcast_ref::<ContextOverflow>().is_some() {
                 return Err(Error::TooBigToCompact);
             }
-            let Some(retry) = retries.next(self.provider, &error) else {
-                return Err(self.request_failed(error));
+            let retry = match retries.next(self.provider, error) {
+                Ok(retry) => retry,
+                Err(error) => return Err(self.request_failed(error)),
             };
             if !self.wait_to_retry(retry).await {
                 return Err(Error::Interrupted);

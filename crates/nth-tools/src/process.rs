@@ -332,9 +332,13 @@ pub(crate) async fn run_to_exit(
             None => Some(exit.await),
         }
     };
+    // Kept, not dropped, until the end: a caller that heeds a cancel through
+    // it (bash) is still listening while a failed command's group is ended
+    // and the pipe drained, so the exit it already has is not thrown away.
+    tokio::pin!(stop);
     let outcome = tokio::select! {
         biased;
-        () = stop => Outcome::Stopped,
+        () = &mut stop => Outcome::Stopped,
         ran = ran => match ran {
             Some(Ok(status)) => Outcome::Exited(status),
             Some(Err(e)) => Outcome::Failed(e),
@@ -346,10 +350,14 @@ pub(crate) async fn run_to_exit(
         // meant to live on.
         Outcome::Exited(status) if status.success() => {}
         // Armed until it is done, so a call dropped meanwhile still kills
-        // what is left.
+        // what is left. A stop meanwhile kills it at once, and the exit
+        // stands: the command had already ended.
         Outcome::Exited(_) => {
             if let Some(pid) = abandoned.0 {
-                end_group(pid).await;
+                tokio::select! {
+                    () = end_group(pid) => {}
+                    () = &mut stop => kill_pid_group(pid),
+                }
             }
         }
         // Still running: killed here, while bash is unreaped and the group
@@ -561,6 +569,48 @@ pub(crate) mod tests {
         assert!(started.elapsed() >= TERM_GRACE, "SIGTERM was ignored");
         let status = child.wait().await.expect("reaped");
         assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let sleep = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
+        assert_process_gone(&sleep).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_while_a_failed_commands_group_ends_kills_it_and_keeps_the_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = shell(
+            "trap '' TERM; sleep 60 & echo $! > pid; echo out; exit 3",
+            dir.path(),
+            "",
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+        let mut stdout = child.stdout.take().expect("piped");
+        let bash = libc::pid_t::try_from(child.id().expect("running")).expect("pid");
+        let stop = tokio_util::sync::CancellationToken::new();
+        // Stops once bash is reaped, while its group, ignoring SIGTERM,
+        // waits out the grace. Spinning keeps the paused clock from
+        // running through that grace first.
+        let stopping = async {
+            // SAFETY: signal 0 only asks whether the process exists.
+            while unsafe { libc::kill(bash, 0) } == 0 {
+                tokio::task::yield_now().await;
+            }
+            stop.cancel();
+        };
+
+        let started = tokio::time::Instant::now();
+        let mut ends = Ends::new(100);
+        let (outcome, ()) = tokio::join!(
+            run_to_exit(&mut child, &mut stdout, None, stop.cancelled(), &mut ends),
+            stopping,
+        );
+
+        assert!(
+            matches!(&outcome, Outcome::Exited(status) if status.code() == Some(3)),
+            "{outcome:?}"
+        );
+        assert_eq!(ends.text(), "out\n");
+        assert!(started.elapsed() < TERM_GRACE, "killed without the grace");
         let sleep = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
         assert_process_gone(&sleep).await;
     }

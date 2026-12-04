@@ -1,4 +1,4 @@
-use nth_protocol::Message;
+use nth_protocol::{INTERRUPTED, Message};
 use nth_session::SHELL_PROMPT;
 
 use super::*;
@@ -363,6 +363,32 @@ fn replays_a_command_you_ran_as_its_bash_row() {
     assert!(
         matches!(&entries[..], [Entry::Tool { call, state: ToolState::Done, .. }] if call.name == "bash"),
         "{entries:?}"
+    );
+}
+
+#[test]
+fn a_stopped_command_replays_its_reason_and_what_it_printed() {
+    let bash = tool("1", "bash", r#"{"command":"cargo build"}"#);
+    let messages = [
+        Message::User("go".into()),
+        Message::Assistant(nth_protocol::AssistantMessage {
+            tool_calls: vec![bash.clone()],
+            ..Default::default()
+        }),
+        Message::tool_failed("1", &format!("{INTERRUPTED}\n\nCompiling a\nCompiling b\n")),
+    ];
+
+    let t = Transcript::replay(PathBuf::from("/repo"), &messages);
+
+    let entries: Vec<_> = t.entries().collect();
+    assert_eq!(
+        entries[1],
+        &Entry::Tool {
+            call: bash,
+            state: ToolState::Failed(INTERRUPTED.into()),
+            output: vec!["Compiling a".into(), "Compiling b".into()],
+            notes: Vec::new(),
+        }
     );
 }
 

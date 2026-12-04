@@ -63,6 +63,18 @@ impl Transcript {
                     };
                     let call = call.clone();
                     let result = match failure_reason(message) {
+                        // A command stopped before its exit says why, then
+                        // what it printed, which showed under its row live.
+                        Some(error) if call.name == "bash" => match error.split_once("\n\n") {
+                            Some((reason, printed)) => {
+                                t.apply(&Event::ToolOutput {
+                                    call_id: call_id.clone(),
+                                    text: printed.to_string(),
+                                });
+                                Err(reason.to_string())
+                            }
+                            None => Err(error.to_string()),
+                        },
                         Some(error) => Err(error.to_string()),
                         // A write streamed nothing; its start showed its content.
                         None if call.name == "write" => Ok(content.clone()),
