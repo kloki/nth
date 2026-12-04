@@ -27,9 +27,9 @@ impl Turn<'_> {
         else {
             return false;
         };
-        // Nothing fits a window that is all reserved buffer: a request
-        // cannot be made smaller than the summary it would start with, so
-        // compacting could never help.
+        // Nothing fits a window of no size (a catalogue entry saying 0): a
+        // request cannot be made smaller than the summary it would start
+        // with, so compacting could never help.
         usable > 0 && last_usage.is_some_and(|usage| usage.context() >= usable)
     }
 
@@ -98,8 +98,11 @@ impl Turn<'_> {
         previous: Option<&str>,
         exchanges: &[compaction::Exchange],
     ) -> Result<String, Error> {
-        let mut prompt =
-            compaction::shorten(previous, exchanges, u64::MAX).ok_or(Error::TooBigToCompact)?;
+        let whole: Vec<&str> = exchanges
+            .iter()
+            .map(|exchange| exchange.at(compaction::Level::Whole))
+            .collect();
+        let mut prompt = compaction::summary_request(previous, &whole, 0);
         let mut refused = None;
         let mut steps = SHRINK_STEPS.iter();
         loop {
@@ -751,23 +754,18 @@ mod tests {
         );
     }
 
-    /// A window that is all reserved buffer has no usable room: no usage,
-    /// however large, can be helped by compacting, so the trigger never
-    /// fires.
+    /// A small model whose output limit is its whole window would reserve
+    /// all of it and never compact; it reserves a share of the window
+    /// instead, so a step that fills the window is compacted.
     #[tokio::test]
-    async fn a_window_with_no_usable_room_never_compacts() {
-        // Each step's usage fills the window; a different call each step,
-        // so the doom-loop guard does not end the turn first.
-        let full = usage(1_000, 10);
+    async fn a_window_the_output_limit_fills_still_compacts() {
         let provider = Scripted::script(vec![
             Reply::Events(vec![
                 StreamEvent::ToolCall(call("1", "echo", r#"{"say":"hi-1"}"#)),
-                StreamEvent::Usage(full),
+                StreamEvent::Usage(usage(1_000, 10)),
             ]),
-            Reply::Events(vec![
-                StreamEvent::ToolCall(call("2", "echo", r#"{"say":"hi-2"}"#)),
-                StreamEvent::Usage(full),
-            ]),
+            Reply::Events(vec![StreamEvent::TextDelta("the summary".into())]),
+            Reply::Events(vec![StreamEvent::TextDelta("done".into())]),
         ]);
         let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Echo)];
         let ctx = ToolContext::new(".".into());
@@ -777,11 +775,10 @@ mod tests {
         let mut spent = spend();
         let mut last_usage = None;
 
-        let result = Turn {
+        Turn {
             provider: &provider,
             route: Route {
-                max_steps: 2,
-                // reserved = min(20k, output) = the whole window.
+                // min(20k, output) would be the whole window.
                 context_window: Some(1_000),
                 max_output: Some(1_000),
                 ..route(100)
@@ -797,15 +794,12 @@ mod tests {
             cancel: &cancel,
         }
         .run()
-        .await;
+        .await
+        .expect("the turn compacts and goes on");
 
-        assert!(matches!(result, Err(Error::TooManySteps(2))), "{result:?}");
-        assert_eq!(
-            summaries(&provider),
-            0,
-            "nothing fires with no room to compact into"
-        );
-        assert_eq!(provider.requests(), 2, "just the two steps");
+        assert_eq!(summaries(&provider), 1, "the full window compacts");
+        assert_eq!(last_summary(&messages), Some("the summary"));
+        assert_eq!(messages.last(), Some(&assistant("done")));
     }
 
     /// A transient failure on the summary request is retried exactly as a

@@ -24,8 +24,8 @@ mod view;
 use std::borrow::Cow;
 
 use nth_protocol::{IMAGE_REMOVED, Message};
-pub(crate) use transcript::{Exchange, exchanges, shorten};
-use transcript::{Level, clip};
+use transcript::clip;
+pub(crate) use transcript::{Exchange, Level, exchanges, shorten};
 pub(crate) use view::effective;
 
 /// Where the last compaction marker in `messages` is, if any: requests
@@ -66,8 +66,8 @@ struct Entry {
     /// Its index in the messages split.
     at: usize,
     text: String,
-    /// Where the kept part starts when everything fits and only the latest
-    /// exchange is kept: a user message or an assistant reply.
+    /// Whether the kept part may start here when everything fits: a user
+    /// message or an assistant reply.
     boundary: bool,
 }
 
@@ -76,9 +76,9 @@ struct Entry {
 /// fits `preserve` tokens are kept, starting at any message, since the
 /// kept part goes out as text with every call and result written out. A
 /// newest entry over `preserve` on its own is summarized with the rest.
-/// When everything fits, only the latest exchange is kept, so there is
-/// something to summarize; when there is a single one, all of it is
-/// summarized — unless the previous checkpoint kept `previous_recent` text,
+/// When everything fits, the kept part starts at the last user message or
+/// assistant reply, so there is something to summarize; when that is the
+/// first message, all of it is summarized — unless the previous checkpoint kept `previous_recent` text,
 /// which then is what gets summarized while everything since stays.
 /// `None` when the messages hold no conversation at all.
 pub(crate) fn split(messages: &[Message], preserve: u64, previous_recent: bool) -> Option<Split> {

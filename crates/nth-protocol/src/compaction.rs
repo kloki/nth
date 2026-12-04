@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 /// the config nor the model's output limit says otherwise.
 const DEFAULT_RESERVED: u64 = 20_000;
 
+/// When the reserve would fill the window, it is this share of the window
+/// instead, but at least `ROOMY_RESERVE` once the window is twice that, as
+/// opencode's ceiling is.
+const SMALL_WINDOW_SHARE: f64 = 0.15;
+const ROOMY_RESERVE: u64 = 16_000;
+
 /// The smallest and largest verbatim tail a compaction keeps.
 const MIN_PRESERVE: u64 = 2_000;
 const MAX_PRESERVE: u64 = 15_000;
@@ -50,15 +56,26 @@ impl Compaction {
     };
 
     /// The buffer kept below the window: the configured one, or
-    /// `min(20_000, output)` by default. A configured one at or above the
-    /// window, such as one set for a larger model, would leave the model no
-    /// room and compaction would never fire, so the default stands in.
+    /// `min(20_000, output)` by default. One at or above the window — set
+    /// for a larger model, or a small model whose output limit is its whole
+    /// window — would leave no room and compaction would never fire, so
+    /// opencode's share of the window stands in.
     pub fn reserved(&self, context_window: Option<u64>, output: Option<u64>) -> u64 {
-        let default = output.unwrap_or(DEFAULT_RESERVED).min(DEFAULT_RESERVED);
-        match self.reserved {
-            0 => default,
-            reserved if context_window.is_some_and(|window| reserved >= window) => default,
+        let reserved = match self.reserved {
+            0 => output.unwrap_or(DEFAULT_RESERVED).min(DEFAULT_RESERVED),
             reserved => reserved,
+        };
+        match context_window {
+            Some(window) if reserved >= window => {
+                let share = (window as f64 * SMALL_WINDOW_SHARE) as u64;
+                let floor = if window >= 2 * ROOMY_RESERVE {
+                    ROOMY_RESERVE
+                } else {
+                    0
+                };
+                share.max(floor)
+            }
+            _ => reserved,
         }
     }
 
@@ -122,8 +139,21 @@ mod tests {
             reserved: 50_000,
             ..Compaction::DEFAULT
         };
-        assert_eq!(large.usable(Some(32_000), Some(8_000)), Some(24_000));
-        assert_eq!(large.usable(Some(50_000), None), Some(30_000));
+        // 16k from a 32k or a 50k window, over their 15%.
+        assert_eq!(large.usable(Some(32_000), Some(8_000)), Some(16_000));
+        assert_eq!(large.usable(Some(50_000), None), Some(34_000));
         assert_eq!(large.usable(Some(200_000), None), Some(150_000));
+        let huge = Compaction {
+            reserved: 200_000,
+            ..Compaction::DEFAULT
+        };
+        // 15% of a 150k window, over 16k.
+        assert_eq!(huge.usable(Some(150_000), None), Some(127_500));
+        // The default fills a small window whose output limit is all of it:
+        // 15%, under 32k.
+        let default = Compaction::DEFAULT;
+        assert_eq!(default.usable(Some(8_000), Some(8_000)), Some(6_800));
+        assert_eq!(default.usable(Some(16_000), Some(32_000)), Some(13_600));
+        assert_eq!(default.usable(Some(200_000), Some(8_000)), Some(192_000));
     }
 }

@@ -314,11 +314,11 @@ Every key with its default, in the order of `nth init`'s template
 
 **`[context]`**
 
-| Key        | Default | Meaning                                                                                           |
-| ---------- | ------- | ------------------------------------------------------------------------------------------------- |
-| `auto`     | `true`  | Compact on its own when a reply fills the model's window.                                         |
-| `reserved` | `0`     | Buffer kept below the window, in tokens; 0, or one at or above the window, sizes it to the model. |
-| `preserve` | `0`     | Recent tokens a compaction keeps as text; 0 sizes it to the window.                               |
+| Key        | Default | Meaning                                                                                                            |
+| ---------- | ------- | ------------------------------------------------------------------------------------------------------------------ |
+| `auto`     | `true`  | Compact on its own when a reply fills the model's window.                                                          |
+| `reserved` | `0`     | Buffer kept below the window, in tokens; 0 sizes it to the model; one that fills the window becomes a share of it. |
+| `preserve` | `0`     | Recent tokens a compaction keeps as text; 0 sizes it to the window.                                                |
 
 **`[task]`** — subagents started with the task tool.
 

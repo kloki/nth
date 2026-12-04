@@ -1,6 +1,6 @@
 use nth_protocol::{AssistantMessage, ToolCall};
 
-use super::{transcript::Level, *};
+use super::*;
 
 fn user(text: &str) -> Message {
     Message::User(text.into())
