@@ -1,7 +1,8 @@
 //! What every protocol's requests share: the one HTTP client, the headers
 //! and deadlines they agree on, and the facts about an HTTP failure that
-//! decide a retry and tell a refusal as too long from the rest. Nothing
-//! here knows any protocol's shapes.
+//! decide a retry and tell a refusal as too long, or as one no wait fixes,
+//! from the rest. Nothing here knows any one protocol's shapes: error codes
+//! are read wherever the common error bodies put them.
 
 use std::time::Duration;
 
@@ -12,10 +13,12 @@ const USER_AGENT: &str = concat!("nth/", env!("CARGO_PKG_VERSION"));
 /// unreachable; waiting longer only delays the retry.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest silence tolerated between two chunks of a reply. A whole
-/// reply may take minutes, so there is no overall deadline, but a live
-/// stream keeps sending (if only keep-alive comments), while a dead
-/// connection would otherwise hang the turn forever.
-pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// reply may take minutes, so there is no overall deadline, but a dead
+/// connection would otherwise hang the turn forever. Long, since a
+/// reasoning model may stream nothing for minutes while it thinks, and
+/// DeepSeek asks clients to wait at least 15; a live stream that sends
+/// keep-alive comments resets it with each. opencode waits as long.
+pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// The longest wait from sending a request to its response's headers. A
 /// server that accepted the connection but never answers, or a proxy that
 /// holds the reply back, would otherwise hang the turn before the idle
@@ -25,6 +28,13 @@ pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// waits as long. Not the client's own timeout, which would also cut a long
 /// reply's body.
 pub(crate) const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
+/// [`RESPONSE_TIMEOUT`] for the model families that may send no headers
+/// for minutes: Gemini while it thinks before a large tool call, DeepSeek
+/// while a request waits in its queue. opencode waits as long.
+const LONG_RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
+/// The catalogue `family` prefixes that get [`LONG_RESPONSE_TIMEOUT`]
+/// (`gemini-pro`, `deepseek-flash` and the like).
+const SLOW_STARTING_FAMILIES: &[&str] = &["gemini", "deepseek"];
 /// The longest wait for a refusal's body; its status alone still says
 /// whether to retry, so a body that never ends is read as empty.
 pub(crate) const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,6 +46,22 @@ pub(crate) fn client() -> Result<reqwest::Client, reqwest::Error> {
         .user_agent(USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
+}
+
+/// How long to wait for the headers of a request to a model of `family`,
+/// as the catalogue names it; a model it does not know waits as long as
+/// most.
+pub(crate) fn response_timeout(family: Option<&str>) -> Duration {
+    let slow = family.is_some_and(|family| {
+        SLOW_STARTING_FAMILIES
+            .iter()
+            .any(|prefix| family.starts_with(prefix))
+    });
+    if slow {
+        LONG_RESPONSE_TIMEOUT
+    } else {
+        RESPONSE_TIMEOUT
+    }
 }
 
 /// Which session `request` is for, as opencode names it: Go routes and
@@ -99,6 +125,14 @@ const TOO_LONG: &[&str] = &[
     "exceeds the maximum",
     "exceeds the token limit",
     "too many tokens",
+    // LiteLLM's `ContextWindowExceededError`.
+    "context window exceeded",
+    // Z.ai's code 1261, in its three wordings.
+    "prompt too long",
+    "prompt exceeds max length",
+    "prompt 超长",
+    // OpenCode Go: "too large for the model's configured input limit".
+    "configured input limit",
 ];
 
 /// Whether `text`, an error body or message, says the input is too long.
@@ -117,6 +151,162 @@ pub(crate) fn too_long(text: &str) -> bool {
 /// status error it was.
 pub(crate) fn context_overflow(status: reqwest::StatusCode, body: &str) -> bool {
     matches!(status.as_u16(), 400 | 413 | 422) && too_long(body)
+}
+
+/// A refusal no wait and no compaction fixes, which you must act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Denial {
+    /// The provider's content policy blocked the request or its reply,
+    /// with the code that says so: the one thing a NewAPI proxy's word
+    /// filter, worded as a server error, says about it.
+    ContentPolicy { code: String },
+    /// The account is out of credit, or over its plan's limit.
+    Quota,
+}
+
+impl Denial {
+    /// The error that carries it, with what the refusal said, if anything
+    /// worth showing.
+    pub(crate) fn describe(&self, message: Option<&str>) -> String {
+        let lead = match self {
+            Denial::ContentPolicy { code } => {
+                format!("refused by the provider's content policy ({code})")
+            }
+            Denial::Quota => "the account is out of credit or over its plan's limit".into(),
+        };
+        match message {
+            Some(message) => format!("{lead}: {message}"),
+            None => lead,
+        }
+    }
+
+    /// What a refusal's error `codes` (lowercased), its `status` and its
+    /// `text` say, as opencode reads them; `status` is `None` for an error
+    /// reported inside a stream without one. A content policy is known by
+    /// its code alone, whatever the status: NewAPI proxies send their word
+    /// filter as a 500. An account out of credit is a 402, a code that says
+    /// so, or a 429 worded as a spent quota rather than a throttle.
+    pub(crate) fn of(
+        codes: &[String],
+        status: Option<reqwest::StatusCode>,
+        text: &str,
+    ) -> Option<Denial> {
+        let coded = |known: &[&str]| codes.iter().find(|code| known.contains(&code.as_str()));
+        if let Some(code) = coded(CONTENT_POLICY_CODES) {
+            return Some(Denial::ContentPolicy { code: code.clone() });
+        }
+        let status = status.map(|status| status.as_u16());
+        let quota = status == Some(402)
+            || coded(QUOTA_CODES).is_some()
+            || (status == Some(429) && spent_quota(text));
+        quota.then_some(Denial::Quota)
+    }
+
+    /// As [`Denial::of`], for a refused request's whole `body`.
+    pub(crate) fn of_body(status: reqwest::StatusCode, body: &str) -> Option<Denial> {
+        let codes = serde_json::from_str::<serde_json::Value>(body)
+            .map(|value| error_codes(&value))
+            .unwrap_or_default();
+        Denial::of(&codes, Some(status), body)
+    }
+}
+
+/// The codes providers and gateways mark a content-policy refusal with,
+/// lowercased, as opencode lists them: Azure's, OpenRouter's, Alibaba's,
+/// Gemini's and OpenAI's (`cyber_policy` its cybersecurity safeguard), and
+/// NewAPI proxies' word filter.
+const CONTENT_POLICY_CODES: &[&str] = &[
+    "content_filter",
+    "content_moderation",
+    "responsibleaipolicyviolation",
+    "content_policy_violation",
+    "image_content_policy_violation",
+    "cyber_policy",
+    "refusal",
+    "datainspectionfailed",
+    "moderation_blocked",
+    "safety",
+    "prohibited_content",
+    "blocklist",
+    "image_safety",
+    "content_blocked",
+    "sensitive_words_detected",
+];
+
+/// The codes for an account out of credit or over its plan, lowercased:
+/// OpenAI's `insufficient_quota`, Anthropic's `billing_error`, and OpenCode
+/// Zen's and Go's typed caps.
+const QUOTA_CODES: &[&str] = &[
+    "insufficient_quota",
+    "usage_not_included",
+    "billing_error",
+    "gousagelimiterror",
+    "budgetlimiterror",
+    "freeusagelimiterror",
+    "creditlimitexceeded",
+];
+
+/// How a 429 says the account's quota is spent, lowercased with `-` and
+/// `_` read as spaces, each with the word before it, with or without a
+/// separator, that makes it a throttle instead: Cerebras's per-minute
+/// `token_quota_exceeded` and a "request rate limit exhausted" (or
+/// "ratelimit exhausted") pass once a wait does.
+const SPENT_QUOTA: &[(&str, Option<&str>)] = &[
+    ("insufficient quota", None),
+    ("insufficient balance", None),
+    ("quota exceeded", Some("token")),
+    ("quotaexceeded", Some("token")),
+    ("budget exceeded", None),
+    ("usage limit", None),
+    ("limit exhausted", Some("rate")),
+    ("package has expired", None),
+    ("plan does not yet include", None),
+];
+
+/// Whether a 429's `text` says the account's quota is spent, not that it
+/// asked too fast.
+fn spent_quota(text: &str) -> bool {
+    let text = text.to_ascii_lowercase().replace(['-', '_'], " ");
+    SPENT_QUOTA.iter().any(|(phrase, throttle)| {
+        text.match_indices(phrase).any(|(at, _)| {
+            throttle.is_none_or(|throttle| !text[..at].trim_end().ends_with(throttle))
+        })
+    })
+}
+
+/// The error codes a provider's error, as JSON, carries, lowercased:
+/// `code`, `type` and `error_type` at its top, in its `error` and in a
+/// failed response's `error`, and the codes nested in an error's
+/// `innererror` (Azure) and `metadata` (OpenRouter). Numbers are left
+/// out: they are statuses, not codes.
+pub(crate) fn error_codes(value: &serde_json::Value) -> Vec<String> {
+    let errors = [
+        Some(value),
+        value.get("error"),
+        value
+            .get("response")
+            .and_then(|response| response.get("error")),
+    ];
+    let mut codes = Vec::new();
+    for error in errors.into_iter().flatten() {
+        let fields = [
+            error.get("code"),
+            error.get("type"),
+            error.get("error_type"),
+            error.get("innererror").and_then(|inner| inner.get("code")),
+            error
+                .get("metadata")
+                .and_then(|metadata| metadata.get("error_type")),
+        ];
+        codes.extend(
+            fields
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_ascii_lowercase),
+        );
+    }
+    codes
 }
 
 #[cfg(test)]
@@ -262,6 +452,89 @@ mod tests {
             "maximum context length"
         ));
         assert!(!too_long(""));
+    }
+
+    #[test]
+    fn gemini_and_deepseek_wait_longer_for_the_headers() {
+        let wait = |family| response_timeout(family).as_secs();
+        assert_eq!(wait(Some("gemini-pro")), 600);
+        assert_eq!(wait(Some("deepseek-flash")), 600);
+        assert_eq!(wait(Some("kimi")), 300);
+        assert_eq!(wait(None), 300);
+    }
+
+    #[test]
+    fn a_spent_quota_is_told_from_a_throttle() {
+        let too_many = reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let denial = |status, body: &str| Denial::of_body(status, body);
+
+        assert_eq!(
+            denial(too_many, r#"{"error":{"code":"insufficient_quota"}}"#),
+            Some(Denial::Quota)
+        );
+        assert_eq!(
+            denial(too_many, "Your package has expired"),
+            Some(Denial::Quota)
+        );
+        assert_eq!(
+            denial(too_many, "Monthly budget-exceeded"),
+            Some(Denial::Quota)
+        );
+        assert_eq!(
+            denial(too_many, "daily quota exceeded for this key"),
+            Some(Denial::Quota)
+        );
+        // Throttles a wait lifts.
+        assert_eq!(denial(too_many, "token_quota_exceeded"), None);
+        assert_eq!(denial(too_many, "request rate limit exhausted"), None);
+        assert_eq!(denial(too_many, "ratelimit exhausted"), None);
+        assert_eq!(denial(too_many, "Rate-limit exhausted"), None);
+        assert_eq!(denial(too_many, "Rate limit reached"), None);
+        // The wording counts only on a 429; a code or a 402 on any.
+        assert_eq!(
+            denial(reqwest::StatusCode::BAD_REQUEST, "usage limit"),
+            None
+        );
+        assert_eq!(
+            denial(
+                reqwest::StatusCode::BAD_REQUEST,
+                r#"{"type":"error","error":{"type":"billing_error","message":"Your credit balance is too low"}}"#
+            ),
+            Some(Denial::Quota)
+        );
+        assert_eq!(
+            denial(reqwest::StatusCode::PAYMENT_REQUIRED, ""),
+            Some(Denial::Quota)
+        );
+    }
+
+    #[test]
+    fn a_content_policy_is_known_by_its_code_wherever_the_body_puts_it() {
+        let denial = |body: &str| Denial::of_body(reqwest::StatusCode::BAD_REQUEST, body);
+        assert_eq!(
+            denial(
+                r#"{"error":{"code":"content_filter","innererror":{"code":"ResponsibleAIPolicyViolation"}}}"#
+            ),
+            Some(Denial::ContentPolicy {
+                code: "content_filter".into()
+            })
+        );
+        assert_eq!(
+            denial(
+                r#"{"error":{"message":"blocked","metadata":{"error_type":"content_policy_violation"}}}"#
+            ),
+            Some(Denial::ContentPolicy {
+                code: "content_policy_violation".into()
+            })
+        );
+        assert_eq!(
+            denial(r#"{"response":{"error":{"code":"cyber_policy"}}}"#),
+            Some(Denial::ContentPolicy {
+                code: "cyber_policy".into()
+            })
+        );
+        assert_eq!(denial(r#"{"error":{"code":"invalid_prompt"}}"#), None);
+        assert_eq!(denial("the content policy is not the problem"), None);
     }
 
     /// A billing refusal that happens to say "token limit" is about the

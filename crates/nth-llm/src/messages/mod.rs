@@ -4,7 +4,7 @@
 mod event;
 mod wire;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use futures::stream::BoxStream;
 use nth_protocol::{BoxError, Request, StreamEvent, ToolCall, Usage};
@@ -12,6 +12,7 @@ use nth_protocol::{BoxError, Request, StreamEvent, ToolCall, Usage};
 use crate::{
     auth::Auth,
     catalog,
+    http::Denial,
     stream::{self, Error, Flow, Out, Protocol, Refusal},
 };
 
@@ -46,20 +47,29 @@ fn max_tokens(known: Option<&catalog::Model>) -> u64 {
 
 /// An `error` event, sent after the 200 status. Retried for a rate
 /// limit, an overload or a server failure; the kinds stand for 429, 529
-/// and 500.
+/// and 500. An account out of credit (`billing_error`) is a
+/// [`Error::Denied`].
 pub(crate) fn provider_error(kind: String, message: String) -> Error {
     let retryable = matches!(
         kind.as_str(),
         "rate_limit_error" | "overloaded_error" | "api_error"
     );
-    Error::Provider {
-        message: if kind.is_empty() {
-            format!("provider error: {message}")
-        } else {
-            format!("provider error {kind}: {message}")
+    // A denial names its kind (and a content policy its code) itself, so
+    // it keeps the provider's own words alone.
+    match Denial::of(&[kind.to_ascii_lowercase()], None, &message) {
+        Some(denial) => Error::Denied {
+            denial,
+            message: (!message.is_empty()).then_some(message),
         },
-        retryable,
-        overflow: false,
+        None => Error::Provider {
+            message: if kind.is_empty() {
+                format!("provider error: {message}")
+            } else {
+                format!("provider error {kind}: {message}")
+            },
+            retryable,
+            overflow: false,
+        },
     }
 }
 
@@ -86,11 +96,13 @@ impl Client {
     /// `known` is the catalogue's entry for the model, if it has one: its
     /// output limit bounds `max_tokens`, which is required here, unlike in
     /// chat completions, and its reasoning options say how it thinks.
+    /// `wait` is how long its headers may take.
     pub(crate) async fn stream(
         &self,
         request: Request<'_>,
         known: Option<&catalog::Model>,
         auth: &Auth,
+        wait: Duration,
     ) -> Result<BoxStream<'static, Result<StreamEvent, BoxError>>, BoxError> {
         let builder = auth
             .api_key(self.0.post())
@@ -103,7 +115,7 @@ impl Client {
                 request.messages,
                 request.tools,
             ));
-        stream::send::<State>(builder, &request, REFUSAL).await
+        stream::send::<State>(builder, &request, REFUSAL, wait).await
     }
 }
 
@@ -218,8 +230,11 @@ mod tests {
     use nth_protocol::{ContextOverflow, Retry};
 
     use super::*;
-    use crate::testing::{
-        chunks, reports_output, retry, runs_no_tools, serve_status, text, until, without_text,
+    use crate::{
+        http::RESPONSE_TIMEOUT,
+        testing::{
+            chunks, reports_output, retry, runs_no_tools, serve_status, text, until, without_text,
+        },
     };
 
     fn events<S>(bytes: S) -> impl futures::Stream<Item = Result<StreamEvent, Error>>
@@ -577,7 +592,7 @@ mod tests {
         let (url, _) = serve_status(400, OVERFLOW).await;
         let client = Client::new(reqwest::Client::new(), url);
         let error = client
-            .stream(request(), None, &Auth::Key("key".into()))
+            .stream(request(), None, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
             .err()
             .expect("refused");
@@ -597,7 +612,7 @@ mod tests {
         let (url, _) = serve_status(400, CONTEXT_LIMIT).await;
         let client = Client::new(reqwest::Client::new(), url);
         let error = client
-            .stream(request(), None, &Auth::Key("key".into()))
+            .stream(request(), None, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
             .err()
             .expect("refused");
@@ -607,7 +622,7 @@ mod tests {
         let (url, _) = serve_status(400, BILLING).await;
         let client = Client::new(reqwest::Client::new(), url);
         let error = client
-            .stream(request(), None, &Auth::Key("key".into()))
+            .stream(request(), None, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
             .err()
             .expect("refused");
@@ -630,7 +645,7 @@ mod tests {
         let (url, _) = serve_status(400, ORDINARY).await;
         let client = Client::new(reqwest::Client::new(), url);
         let error = client
-            .stream(request(), None, &Auth::Key("key".into()))
+            .stream(request(), None, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
             .err()
             .expect("refused");
@@ -640,7 +655,7 @@ mod tests {
             matches!(
                 error.downcast_ref::<Error>(),
                 Some(Error::Status { status, message, .. })
-                    if *status == reqwest::StatusCode::BAD_REQUEST && message == "invalid model"
+                    if *status == reqwest::StatusCode::BAD_REQUEST && message.as_deref() == Some("invalid model")
             ),
             "{error}"
         );
