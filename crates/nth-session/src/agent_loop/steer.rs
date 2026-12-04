@@ -37,7 +37,13 @@ impl Turn<'_> {
     /// on a long turn hears it at its next step rather than when the turn
     /// ends: the notices first, so the transcript reads them back, then the
     /// prompts, as a turn's own prompt follows its notices.
-    pub(super) async fn hand_over(&mut self) {
+    ///
+    /// `continuation`, the note asking the model to go on after a reply cut
+    /// at the output limit, follows the notices in the same message, so
+    /// the history never holds two user messages in a row. A prompt that
+    /// waits takes its place: what you typed supersedes going on with the
+    /// old work. `true` when a prompt was handed over.
+    pub(super) async fn hand_over(&mut self, continuation: Option<String>) -> bool {
         let curios = self.take_curios();
         let loaded = self
             .ctx
@@ -51,14 +57,21 @@ impl Turn<'_> {
             .flatten();
         let notices = Some(notices.collect::<Vec<_>>().join("\n")).filter(|n| !n.is_empty());
         let prompts = self.inbox.take_prompts();
-        let shown = [notices.clone(), prompts.clone()].into_iter().flatten();
-        let shown = shown.collect::<Vec<_>>().join("\n");
-        let sent = [notices, prompts.map(|prompts| steered(&prompts, self.ctx))];
+        let prompted = prompts.is_some();
+        let continuation = continuation.filter(|_| !prompted);
+        let shown = [notices.clone(), prompts.clone(), continuation.clone()];
+        let shown = shown.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let sent = [
+            notices,
+            prompts.map(|prompts| steered(&prompts, self.ctx)),
+            continuation,
+        ];
         let sent = sent.into_iter().flatten().collect::<Vec<_>>().join("\n");
         if !sent.is_empty() {
             self.messages.push(Message::User(sent));
             emit(self.events, self.cancel, Event::Notice(shown)).await;
         }
+        prompted
     }
 
     /// The review feedback sent while the tools ran, recorded, as notices

@@ -297,14 +297,18 @@ impl Turn<'_> {
             // A reply cut at the output limit is rarely the answer the
             // model meant, so it is asked to go on, a step like any other.
             // Not on the last step, which has none left to go on in, nor
-            // once cancelled, which would leave the note unanswered.
+            // once cancelled, which would leave the note unanswered. What
+            // waits in the inbox goes with the note, and a prompt you sent
+            // takes its place, so it never waits behind a continuation.
             let go_on = !last && !self.cancel.is_cancelled();
             match cut {
                 Some(cut) if go_on && continued < output_limit::MAX_CONTINUATIONS => {
-                    continued += 1;
                     let note = output_limit::note(cut.calls_dropped);
-                    self.messages.push(Message::User(note.clone()));
-                    emit(self.events, self.cancel, Event::Notice(note)).await;
+                    // You spoke, so a later cut starts the count over.
+                    continued = match self.hand_over(Some(note.to_string())).await {
+                        true => 0,
+                        false => continued + 1,
+                    };
                     continue;
                 }
                 Some(_) => {}
@@ -362,7 +366,7 @@ impl Turn<'_> {
             if waiting && !self.inbox.wakes() {
                 return Ok(());
             }
-            self.hand_over().await;
+            self.hand_over(None).await;
             self.publish_preview(Phase::Ready, false, *last_usage);
         }
         Err(Error::TooManySteps(max_steps))

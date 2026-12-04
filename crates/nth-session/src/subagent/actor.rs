@@ -6,7 +6,7 @@
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-use nth_protocol::{Event, Message, Provider, Tool};
+use nth_protocol::{CUT_NOTE, CUT_NOTE_WITH_CALLS, Event, Message, Provider, Tool};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
@@ -558,8 +558,9 @@ async fn budget(timeout: Option<Duration>) {
 
 /// The model's last answer: the message that ended the turn, since a turn
 /// ends when the model answers without tools. A reply cut at the output
-/// limit and continued is part of it: the model was told not to repeat
-/// itself, so the last message alone would be the answer's tail.
+/// limit and continued is part of it, without the note on where it was
+/// cut: the model was told not to repeat itself, so the last message alone
+/// would be the answer's tail.
 fn last_answer(session: &Session) -> String {
     let messages = &session.messages;
     let Some(end) = messages
@@ -570,17 +571,34 @@ fn last_answer(session: &Session) -> String {
     };
     let mut parts = Vec::new();
     let mut rest = &messages[..=end];
+    let mut continued = false;
     while let [before @ .., Message::Assistant(reply)] = rest {
-        parts.push(reply.text.trim());
+        let text = reply.text.trim();
+        parts.push(if continued {
+            without_cut_note(text)
+        } else {
+            text
+        });
         match before {
             [earlier @ .., Message::User(note)] if output_limit::strip(note) == Some("") => {
                 rest = earlier;
+                continued = true;
             }
             _ => break,
         }
     }
     parts.reverse();
+    parts.retain(|part| !part.is_empty());
     parts.join("\n\n")
+}
+
+/// `text` without the note a provider ends a cut reply with, which in a
+/// continued answer only marks a seam.
+fn without_cut_note(text: &str) -> &str {
+    [CUT_NOTE, CUT_NOTE_WITH_CALLS]
+        .into_iter()
+        .find_map(|note| text.strip_suffix(note))
+        .map_or(text, str::trim_end)
 }
 
 /// `false` once the front-end is gone, when the actor should end: nobody
@@ -674,18 +692,29 @@ mod tests {
                 ..Default::default()
             })
         };
-        let note = output_limit::note(false);
+        let note = || Message::User(output_limit::note(false).into());
         let mut session = session();
         session.messages = vec![
             Message::User("go".into()),
             reply("looking"),
             Message::User("<task id=\"2\"/>".into()),
-            reply("first half [cut]"),
-            Message::User(note),
+            reply(&format!("first half\n\n{CUT_NOTE}")),
+            note(),
+            // A reply cut before it said anything is the note alone.
+            reply(CUT_NOTE_WITH_CALLS),
+            note(),
             reply("second half"),
         ];
 
-        assert_eq!(last_answer(&session), "first half [cut]\n\nsecond half");
+        assert_eq!(last_answer(&session), "first half\n\nsecond half");
+
+        // A turn the third cut ended keeps its note: the answer stops there.
+        session.messages.push(note());
+        session.messages.push(reply(&format!("more\n\n{CUT_NOTE}")));
+        assert_eq!(
+            last_answer(&session),
+            format!("first half\n\nsecond half\n\nmore\n\n{CUT_NOTE}")
+        );
     }
 
     /// The jobs of an actor whose registry still holds it, and so goes

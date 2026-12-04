@@ -19,7 +19,9 @@ pub mod title;
 pub mod usage;
 pub mod work;
 
-pub use agent_loop::{DEFAULT_MAX_STEPS, DEFAULT_TOOL_TIMEOUT, Error};
+pub use agent_loop::{
+    DEFAULT_MAX_STEPS, DEFAULT_TOOL_TIMEOUT, Error, output_limit::note as output_limit_note,
+};
 pub(crate) use agent_loop::{Route, Turn};
 pub use front_end::FrontEnd;
 pub use inbox::Inbox;

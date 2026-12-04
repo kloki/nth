@@ -13,6 +13,7 @@ use std::{
 
 use futures::{Stream, StreamExt, stream::BoxStream};
 use nth_protocol::{BoxError, ContextOverflow, Request, Retry, StreamEvent, ToolCall};
+pub(crate) use nth_protocol::{CUT_NOTE, CUT_NOTE_WITH_CALLS};
 
 use crate::{
     http::{
@@ -391,9 +392,6 @@ pub(crate) fn window_filled(reason: &str) -> Error {
     }
 }
 
-pub(crate) const CUT_NOTE: &str = "[reply cut at the output token limit]";
-pub(crate) const CUT_NOTE_WITH_CALLS: &str =
-    "[reply cut at the output token limit; its tool calls were dropped]";
 pub(crate) const FILTER_NOTE: &str = "[reply stopped by the provider's content filter]";
 pub(crate) const FILTER_NOTE_WITH_CALLS: &str =
     "[reply stopped by the provider's content filter; its tool calls were dropped]";

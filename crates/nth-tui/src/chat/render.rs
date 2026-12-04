@@ -676,19 +676,31 @@ mod tests {
 
     #[test]
     fn the_note_after_a_cut_reply_is_a_notice_row() {
-        let note = "<system-reminder>\nYour last response hit the output token limit (stop reason: length). \
-                    Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.\n\
-                    </system-reminder>";
+        let note = nth_session::output_limit_note(true);
         let mut t = transcript();
         t.apply(&Event::Notice(note.into()));
+        // A notice that waited goes in front of it, in the same message.
+        t.apply(&Event::Notice(format!(
+            "<monitor id=\"1\" description=\"ci\" log=\"/l/1.log\">\nfailed\n</monitor>\n{note}"
+        )));
         let total = t.layout(60, ChatSettings::default());
         let lines = t.visible(0, total);
+        let continued = format!(
+            "  {} continued after the output token limit",
+            nth_icons::icons().retry
+        );
         assert_eq!(
             text(&lines),
-            [format!(
-                "  {} continued after the output token limit",
-                nth_icons::icons().retry
-            )]
+            [
+                continued.as_str(),
+                "",
+                &format!(
+                    "  {} monitor 1 · ci · 1 line",
+                    nth_icons::icons().tool.monitor
+                ),
+                "",
+                continued.as_str(),
+            ]
         );
         assert_eq!(lines[0].spans[1].style.fg, Some(Color::Yellow));
     }
