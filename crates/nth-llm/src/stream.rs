@@ -59,12 +59,13 @@ pub(crate) enum Error {
     /// A refusal no wait fixes and you must act on, refused upfront or in
     /// the stream: a content policy, or an account out of credit. Never
     /// retried, though its status (a 429, a 500) would otherwise be.
-    #[error("{}: {message}", .denial.lead())]
+    #[error("{}", .denial.describe(.message.as_deref()))]
     Denied {
         denial: Denial,
-        /// What the refusal says, as the status or provider error it came
-        /// as would read.
-        message: String,
+        /// What the refusal says, when worth showing: not a content
+        /// policy's refusal worded as a server error, which only
+        /// contradicts the code.
+        message: Option<String>,
     },
     /// Signing the request failed before it was sent: a ChatGPT login
     /// whose token could not be refreshed. Kept whole, so it reads as the
@@ -238,11 +239,20 @@ pub(crate) fn status_error(
     };
     Box::new(match denial {
         Some(denial) => Error::Denied {
+            message: says_why(&denial, Some(status)).then(|| error.to_string()),
             denial,
-            message: error.to_string(),
         },
         None => error,
     })
+}
+
+/// Whether a denial's own message is worth showing beside it: not for a
+/// content policy refused with a 5xx, as NewAPI proxies do, whose message
+/// is a generic server error ("please try again later") that the code
+/// contradicts.
+pub(crate) fn says_why(denial: &Denial, status: Option<reqwest::StatusCode>) -> bool {
+    !matches!(denial, Denial::ContentPolicy { .. })
+        || !status.is_some_and(|status| status.is_server_error())
 }
 
 /// Whether a refusal's body says nothing worth showing: empty, or a
@@ -668,26 +678,39 @@ mod tests {
 
     #[tokio::test]
     async fn a_content_policy_refusal_is_never_retried() {
-        for (status, body) in [(500, SENSITIVE_WORDS), (400, CYBER_POLICY)] {
+        for (status, body, code) in [
+            (500, SENSITIVE_WORDS, "sensitive_words_detected"),
+            (400, CYBER_POLICY, "cyber_policy"),
+        ] {
             let error = refused(status, body).await;
             assert_eq!(retry(&error), None, "{status}: {error}");
             assert!(
                 matches!(
                     error.downcast_ref::<Error>(),
                     Some(Error::Denied {
-                        denial: Denial::ContentPolicy,
+                        denial: Denial::ContentPolicy { code: matched },
                         ..
-                    })
+                    }) if matched == code
                 ),
                 "{status}: {error}"
             );
-            assert!(
-                error
-                    .to_string()
-                    .starts_with("refused by the provider's content policy"),
-                "{error}"
-            );
         }
+
+        // The word filter's own message is a generic server error, which
+        // would contradict the code; the safeguard's says why.
+        let filtered = refused(500, SENSITIVE_WORDS).await;
+        assert_eq!(
+            filtered.to_string(),
+            "refused by the provider's content policy (sensitive_words_detected)"
+        );
+        let flagged = refused(400, CYBER_POLICY).await.to_string();
+        assert!(
+            flagged.starts_with(
+                "refused by the provider's content policy (cyber_policy): 400 Bad Request: "
+            ),
+            "{flagged}"
+        );
+        assert!(flagged.contains("possible cybersecurity risk"), "{flagged}");
     }
 
     /// OpenAI's refusal for an account with no credit left, as a 429.
@@ -756,6 +779,7 @@ mod tests {
             br#"{"error":{"message":"litellm.ContextWindowExceededError: litellm.BadRequestError: litellm._pre_call_checks: Context Window exceeded for given call. No models have context window large enough for this call.","type":null,"param":null,"code":"400"}}"#.as_slice(),
             br#"{"error":{"code":"1261","message":"Prompt too long"}}"#,
             br#"{"error":{"code":"1261","message":"Prompt exceeds max length"}}"#,
+            "{\"error\":{\"code\":\"1261\",\"message\":\"Prompt 超长\"}}".as_bytes(),
             br#"{"error":{"message":"This text request is too large for the model's configured input limit.","type":"invalid_request_error"}}"#,
             br#"{"error":{"type":"server_error","message":"Upstream request failed: [400003] Input tokens exceed the model context limit."}}"#,
         ] {

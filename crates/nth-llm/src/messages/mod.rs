@@ -54,12 +54,15 @@ pub(crate) fn provider_error(kind: String, message: String) -> Error {
         kind.as_str(),
         "rate_limit_error" | "overloaded_error" | "api_error"
     );
-    let denial = Denial::of(&[kind.to_ascii_lowercase()], None, &message);
-    let message = format!("provider error {kind}: {message}");
-    match denial {
-        Some(denial) => Error::Denied { denial, message },
+    // A denial names its kind (and a content policy its code) itself, so
+    // it keeps the provider's own words alone.
+    match Denial::of(&[kind.to_ascii_lowercase()], None, &message) {
+        Some(denial) => Error::Denied {
+            denial,
+            message: (!message.is_empty()).then_some(message),
+        },
         None => Error::Provider {
-            message,
+            message: format!("provider error {kind}: {message}"),
             retryable,
             overflow: false,
         },

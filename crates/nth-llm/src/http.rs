@@ -127,9 +127,10 @@ const TOO_LONG: &[&str] = &[
     "too many tokens",
     // LiteLLM's `ContextWindowExceededError`.
     "context window exceeded",
-    // Z.ai's code 1261, in both its wordings.
+    // Z.ai's code 1261, in its three wordings.
     "prompt too long",
     "prompt exceeds max length",
+    "prompt 超长",
     // OpenCode Go: "too large for the model's configured input limit".
     "configured input limit",
 ];
@@ -153,20 +154,29 @@ pub(crate) fn context_overflow(status: reqwest::StatusCode, body: &str) -> bool 
 }
 
 /// A refusal no wait and no compaction fixes, which you must act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Denial {
-    /// The provider's content policy blocked the request or its reply.
-    ContentPolicy,
+    /// The provider's content policy blocked the request or its reply,
+    /// with the code that says so: the one thing a NewAPI proxy's word
+    /// filter, worded as a server error, says about it.
+    ContentPolicy { code: String },
     /// The account is out of credit, or over its plan's limit.
     Quota,
 }
 
 impl Denial {
-    /// How the error that carries it begins.
-    pub(crate) fn lead(self) -> &'static str {
-        match self {
-            Denial::ContentPolicy => "refused by the provider's content policy",
-            Denial::Quota => "the account is out of credit or over its plan's limit",
+    /// The error that carries it, with what the refusal said, if anything
+    /// worth showing.
+    pub(crate) fn describe(&self, message: Option<&str>) -> String {
+        let lead = match self {
+            Denial::ContentPolicy { code } => {
+                format!("refused by the provider's content policy ({code})")
+            }
+            Denial::Quota => "the account is out of credit or over its plan's limit".into(),
+        };
+        match message {
+            Some(message) => format!("{lead}: {message}"),
+            None => lead,
         }
     }
 
@@ -181,13 +191,14 @@ impl Denial {
         status: Option<reqwest::StatusCode>,
         text: &str,
     ) -> Option<Denial> {
-        let coded = |known: &[&str]| codes.iter().any(|code| known.contains(&code.as_str()));
-        if coded(CONTENT_POLICY_CODES) {
-            return Some(Denial::ContentPolicy);
+        let coded = |known: &[&str]| codes.iter().find(|code| known.contains(&code.as_str()));
+        if let Some(code) = coded(CONTENT_POLICY_CODES) {
+            return Some(Denial::ContentPolicy { code: code.clone() });
         }
         let status = status.map(|status| status.as_u16());
-        let quota =
-            status == Some(402) || coded(QUOTA_CODES) || (status == Some(429) && spent_quota(text));
+        let quota = status == Some(402)
+            || coded(QUOTA_CODES).is_some()
+            || (status == Some(429) && spent_quota(text));
         quota.then_some(Denial::Quota)
     }
 
@@ -236,17 +247,18 @@ const QUOTA_CODES: &[&str] = &[
 ];
 
 /// How a 429 says the account's quota is spent, lowercased with `-` and
-/// `_` read as spaces, each with the wording before it that makes it a
-/// throttle instead: Cerebras's per-minute `token_quota_exceeded` and a
-/// "request rate limit exhausted" pass once a wait does.
+/// `_` read as spaces, each with the word before it, with or without a
+/// separator, that makes it a throttle instead: Cerebras's per-minute
+/// `token_quota_exceeded` and a "request rate limit exhausted" (or
+/// "ratelimit exhausted") pass once a wait does.
 const SPENT_QUOTA: &[(&str, Option<&str>)] = &[
     ("insufficient quota", None),
     ("insufficient balance", None),
-    ("quota exceeded", Some("token ")),
-    ("quotaexceeded", Some("token ")),
+    ("quota exceeded", Some("token")),
+    ("quotaexceeded", Some("token")),
     ("budget exceeded", None),
     ("usage limit", None),
-    ("limit exhausted", Some("rate ")),
+    ("limit exhausted", Some("rate")),
     ("package has expired", None),
     ("plan does not yet include", None),
 ];
@@ -256,8 +268,9 @@ const SPENT_QUOTA: &[(&str, Option<&str>)] = &[
 fn spent_quota(text: &str) -> bool {
     let text = text.to_ascii_lowercase().replace(['-', '_'], " ");
     SPENT_QUOTA.iter().any(|(phrase, throttle)| {
-        text.match_indices(phrase)
-            .any(|(at, _)| throttle.is_none_or(|throttle| !text[..at].ends_with(throttle)))
+        text.match_indices(phrase).any(|(at, _)| {
+            throttle.is_none_or(|throttle| !text[..at].trim_end().ends_with(throttle))
+        })
     })
 }
 
@@ -474,6 +487,8 @@ mod tests {
         // Throttles a wait lifts.
         assert_eq!(denial(too_many, "token_quota_exceeded"), None);
         assert_eq!(denial(too_many, "request rate limit exhausted"), None);
+        assert_eq!(denial(too_many, "ratelimit exhausted"), None);
+        assert_eq!(denial(too_many, "Rate-limit exhausted"), None);
         assert_eq!(denial(too_many, "Rate limit reached"), None);
         // The wording counts only on a 429; a code or a 402 on any.
         assert_eq!(
@@ -500,17 +515,23 @@ mod tests {
             denial(
                 r#"{"error":{"code":"content_filter","innererror":{"code":"ResponsibleAIPolicyViolation"}}}"#
             ),
-            Some(Denial::ContentPolicy)
+            Some(Denial::ContentPolicy {
+                code: "content_filter".into()
+            })
         );
         assert_eq!(
             denial(
                 r#"{"error":{"message":"blocked","metadata":{"error_type":"content_policy_violation"}}}"#
             ),
-            Some(Denial::ContentPolicy)
+            Some(Denial::ContentPolicy {
+                code: "content_policy_violation".into()
+            })
         );
         assert_eq!(
             denial(r#"{"response":{"error":{"code":"cyber_policy"}}}"#),
-            Some(Denial::ContentPolicy)
+            Some(Denial::ContentPolicy {
+                code: "cyber_policy".into()
+            })
         );
         assert_eq!(denial(r#"{"error":{"code":"invalid_prompt"}}"#), None);
         assert_eq!(denial("the content policy is not the problem"), None);

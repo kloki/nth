@@ -29,15 +29,18 @@ pub(crate) fn provider_error(
     codes: &[String],
 ) -> Error {
     let overflow = status.is_some_and(|status| http::context_overflow(status, &message));
-    let denial = Denial::of(codes, status, &message);
-    let message = match status {
-        Some(status) => format!("provider error {status}: {message}"),
-        None => format!("provider error: {message}"),
-    };
-    match denial {
-        Some(denial) if !overflow => Error::Denied { denial, message },
+    match Denial::of(codes, status, &message) {
+        // A denial names its kind (and a content policy its code) itself,
+        // so it keeps the gateway's own words alone, if they say why.
+        Some(denial) if !overflow => Error::Denied {
+            message: (stream::says_why(&denial, status) && !message.is_empty()).then_some(message),
+            denial,
+        },
         _ => Error::Provider {
-            message,
+            message: match status {
+                Some(status) => format!("provider error {status}: {message}"),
+                None => format!("provider error: {message}"),
+            },
             retryable: status.is_some_and(transient),
             overflow,
         },
@@ -541,11 +544,12 @@ mod tests {
                 b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
                   data: {\"error\":{\"message\":\"Internal server error.\",\"type\":\"api_error\",\"code\":\"sensitive_words_detected\",\"status\":500}}\n\n"
                     .as_slice(),
-                "refused by the provider's content policy",
+                // The 500's generic message would contradict the code.
+                "refused by the provider's content policy (sensitive_words_detected)",
             ),
             (
                 b"data: {\"error\":{\"message\":\"You exceeded your current quota.\",\"type\":\"insufficient_quota\",\"code\":429}}\n\n",
-                "out of credit",
+                "the account is out of credit or over its plan's limit: You exceeded your current quota.",
             ),
         ] {
             let (url, _) = serve_once(body).await;
@@ -559,7 +563,7 @@ mod tests {
             let Some(Err(error)) = events.last() else {
                 panic!("expected an error, got {events:?}");
             };
-            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(error.to_string(), expected);
             assert_eq!(retry(error), None, "{error}");
         }
     }

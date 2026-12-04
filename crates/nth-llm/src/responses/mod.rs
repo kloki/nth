@@ -21,12 +21,15 @@ use crate::{
 /// out of credit is a [`Error::Denied`].
 pub(crate) fn provider_error(kind: String, message: String) -> Error {
     let retryable = matches!(kind.as_str(), "rate_limit_exceeded" | "server_error");
-    let denial = Denial::of(&[kind.to_ascii_lowercase()], None, &message);
-    let message = format!("provider error {kind}: {message}");
-    match denial {
-        Some(denial) => Error::Denied { denial, message },
+    // A denial names its kind (and a content policy its code) itself, so
+    // it keeps the provider's own words alone.
+    match Denial::of(&[kind.to_ascii_lowercase()], None, &message) {
+        Some(denial) => Error::Denied {
+            denial,
+            message: (!message.is_empty()).then_some(message),
+        },
         None => Error::Provider {
-            message,
+            message: format!("provider error {kind}: {message}"),
             retryable,
             overflow: false,
         },
@@ -448,8 +451,9 @@ mod tests {
         assert!(
             matches!(
                 events.last(),
-                Some(Err(Error::Denied { denial: Denial::ContentPolicy, message }))
-                    if message == "provider error content_filter: response stopped early"
+                Some(Err(Error::Denied { denial: Denial::ContentPolicy { code }, message }))
+                    if code == "content_filter"
+                        && message.as_deref() == Some("response stopped early")
             ),
             "{events:?}"
         );
