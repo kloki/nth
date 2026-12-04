@@ -4,25 +4,32 @@
 mod event;
 mod wire;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use futures::stream::BoxStream;
 use nth_protocol::{BoxError, Request, StreamEvent, ToolCall, Usage};
 
 use crate::{
     auth::Auth,
+    http::Denial,
     stream::{self, Error, Flow, Out, Protocol, Refusal},
 };
 
 /// An `error` event or a failed response, sent after the 200 status;
 /// also a response stopped for a reason other than its length. Retried
-/// for a rate limit or a server failure.
+/// for a rate limit or a server failure; a content policy or an account
+/// out of credit is a [`Error::Denied`].
 pub(crate) fn provider_error(kind: String, message: String) -> Error {
     let retryable = matches!(kind.as_str(), "rate_limit_exceeded" | "server_error");
-    Error::Provider {
-        message: format!("provider error {kind}: {message}"),
-        retryable,
-        overflow: false,
+    let denial = Denial::of(&[kind.to_ascii_lowercase()], None, &message);
+    let message = format!("provider error {kind}: {message}");
+    match denial {
+        Some(denial) => Error::Denied { denial, message },
+        None => Error::Provider {
+            message,
+            retryable,
+            overflow: false,
+        },
     }
 }
 
@@ -38,8 +45,9 @@ pub(crate) const REFUSAL: Refusal = Refusal {
 };
 
 /// A ChatGPT plan refusal that no wait fixes: a usage limit (a 429 whose
-/// reset OpenAI does not say), an account or workspace that may not use
-/// its plan, or a request the plan does not cover. The 503 ones
+/// reset OpenAI does not say, or the cap a workspace admin set for its
+/// member), an account or workspace that may not use its plan, or a
+/// request the plan does not cover. The 503 ones
 /// (`subscription_sharing_usage_unavailable`,
 /// `subscription_sharing_user_unavailable`) are retried as usual.
 fn final_refusal(body: &str) -> bool {
@@ -48,6 +56,7 @@ fn final_refusal(body: &str) -> bool {
             error.error.code.as_deref(),
             Some(
                 "subscription_sharing_usage_limit_exceeded"
+                    | "subscription_sharing_workplace_individual_usage_limit_exceeded"
                     | "subscription_sharing_user_not_eligible"
                     | "subscription_sharing_unsupported_capability"
                     | "subscription_sharing_route_not_supported"
@@ -67,12 +76,14 @@ impl Client {
     }
 
     /// `reasons` is whether the model is known to reason, which asks for
-    /// its summary even when the effort is left to it.
+    /// its summary even when the effort is left to it; `wait` is how long
+    /// its headers may take.
     pub(crate) async fn stream(
         &self,
         request: Request<'_>,
         reasons: bool,
         auth: &Auth,
+        wait: Duration,
     ) -> Result<BoxStream<'static, Result<StreamEvent, BoxError>>, BoxError> {
         let builder = auth.bearer(self.0.post()).json(&wire::body(
             request.model,
@@ -82,7 +93,7 @@ impl Client {
             request.messages,
             request.tools,
         ));
-        stream::send::<State>(builder, &request, REFUSAL).await
+        stream::send::<State>(builder, &request, REFUSAL, wait).await
     }
 }
 
@@ -197,8 +208,11 @@ mod tests {
     use nth_protocol::{ContextOverflow, Retry};
 
     use super::*;
-    use crate::testing::{
-        chunks, reports_output, retry, runs_no_tools, serve_status, text, until, without_text,
+    use crate::{
+        http::RESPONSE_TIMEOUT,
+        testing::{
+            chunks, reports_output, retry, runs_no_tools, serve_status, text, until, without_text,
+        },
     };
 
     fn events<S>(bytes: S) -> impl futures::Stream<Item = Result<StreamEvent, Error>>
@@ -419,6 +433,8 @@ mod tests {
         );
     }
 
+    /// Stopped by the content filter, it is a content-policy refusal,
+    /// never retried.
     #[tokio::test]
     async fn a_response_stopped_for_another_reason_is_the_error() {
         let fixture = std::str::from_utf8(FIXTURE).expect("utf-8 fixture");
@@ -432,7 +448,7 @@ mod tests {
         assert!(
             matches!(
                 events.last(),
-                Some(Err(Error::Provider { message, retryable: false, .. }))
+                Some(Err(Error::Denied { denial: Denial::ContentPolicy, message }))
                     if message == "provider error content_filter: response stopped early"
             ),
             "{events:?}"
@@ -461,12 +477,43 @@ mod tests {
         );
     }
 
+    /// A refusal reported after the 200 status that no wait fixes: one by
+    /// a content policy, and an account out of credit.
+    #[tokio::test]
+    async fn an_error_event_no_wait_fixes_is_not_retried() {
+        for (event, expected) in [
+            (
+                br#"{"type":"error","sequence_number":1,"code":"cyber_policy","message":"This content was flagged for possible cybersecurity risk.","param":null}"#.as_slice(),
+                "refused by the provider's content policy",
+            ),
+            (
+                br#"{"type":"error","code":"insufficient_quota","message":"You exceeded your current quota.","param":null}"#,
+                "out of credit",
+            ),
+        ] {
+            let input = [
+                fixture_until("event: response.output_item.added"),
+                b"event: error\ndata: ",
+                event,
+                b"\n\n",
+            ]
+            .concat();
+            let events = replay_bytes(&input, input.len()).await;
+            let Some(Err(error)) = events.into_iter().last() else {
+                panic!("expected an error");
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            let error: BoxError = Box::new(error);
+            assert_eq!(retry(&error), None, "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn an_overflow_refusal_becomes_a_context_overflow() {
         let (url, _) = serve_status(400, OVERFLOW).await;
         let client = Client::new(reqwest::Client::new(), url);
         let error = client
-            .stream(request(), false, &Auth::Key("key".into()))
+            .stream(request(), false, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
             .err()
             .expect("refused");
@@ -482,7 +529,7 @@ mod tests {
         let (url, _) = serve_status(400, ORDINARY).await;
         let client = Client::new(reqwest::Client::new(), url);
         let error = client
-            .stream(request(), false, &Auth::Key("key".into()))
+            .stream(request(), false, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
             .err()
             .expect("refused");
@@ -492,7 +539,7 @@ mod tests {
             matches!(
                 error.downcast_ref::<Error>(),
                 Some(Error::Status { status, message, .. })
-                    if *status == reqwest::StatusCode::BAD_REQUEST && message == "invalid model"
+                    if *status == reqwest::StatusCode::BAD_REQUEST && message.as_deref() == Some("invalid model")
             ),
             "{error}"
         );
@@ -525,6 +572,7 @@ mod tests {
                 serde_json::json!({"error": {"code": code, "message": "plan says no"}}).to_string(),
                 None,
                 REFUSAL,
+                "POST url",
             )
         };
         let limited = refused(429, "subscription_sharing_usage_limit_exceeded");
@@ -532,6 +580,14 @@ mod tests {
         assert!(limited.to_string().contains("plan says no"), "{limited}");
         assert_eq!(
             retry(&refused(403, "subscription_sharing_user_not_eligible")),
+            None
+        );
+        // A cap the workspace admin set for this member.
+        assert_eq!(
+            retry(&refused(
+                429,
+                "subscription_sharing_workplace_individual_usage_limit_exceeded"
+            )),
             None
         );
         assert_eq!(
