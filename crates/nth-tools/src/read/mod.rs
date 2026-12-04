@@ -19,8 +19,8 @@ use serde_json::json;
 pub struct ReadConfig {
     /// Lines returned when the model gives no `limit`.
     pub default_limit: usize,
-    pub max_line_chars: usize,
-    /// Output stops before this many bytes, whatever the `limit`.
+    /// Output stops before this many bytes, whatever the `limit`. Lines
+    /// are returned whole within it.
     pub max_bytes: usize,
 }
 
@@ -36,6 +36,10 @@ const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
 /// binary file by a NUL.
 const HEAD: u64 = 8192;
 
+/// How much of a line larger than the whole output budget is shown: it
+/// can never be returned whole, but its start tells the model what it is.
+const EXCERPT_CHARS: usize = 2000;
+
 /// Wraps an instruction file attached to what was read.
 const INSTRUCTION: &str = include_str!("instruction.md");
 
@@ -43,7 +47,6 @@ impl Default for ReadConfig {
     fn default() -> Self {
         Self {
             default_limit: 2000,
-            max_line_chars: 2000,
             max_bytes: 50 * 1024,
         }
     }
@@ -76,7 +79,8 @@ impl Tool for Read {
             name: "read",
             description: include_str!("description.txt")
                 .replace("{default_limit}", &self.config.default_limit.to_string())
-                .replace("{max_line_chars}", &self.config.max_line_chars.to_string()),
+                .replace("{max_size}", &size(self.config.max_bytes as u64))
+                .replace("{excerpt_chars}", &EXCERPT_CHARS.to_string()),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -372,6 +376,17 @@ async fn list_dir(path: &Path, offset: usize, limit: usize) -> ToolResult {
     Ok(out)
 }
 
+/// A size for the model to read: bytes, KB or MB.
+fn size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} bytes")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 /// Why `Lines::next` returned.
 enum Next {
     /// A line, possibly the last one with no ending.
@@ -389,6 +404,9 @@ struct Lines<R> {
     reader: R,
     read: u64,
     stop: u64,
+    /// The length in bytes of the line `next` last read, all of it, not
+    /// only what it kept.
+    len: usize,
 }
 
 impl<R: BufRead> Lines<R> {
@@ -398,7 +416,11 @@ impl<R: BufRead> Lines<R> {
     /// as `str::lines` ends one, at `\n` or `\r\n`.
     fn next(&mut self, line: &mut Vec<u8>, keep: usize) -> std::io::Result<Next> {
         line.clear();
-        let mut len = 0;
+        self.len = 0;
+        // Whether the line so far ends in `\r`, which a `\n` after it
+        // makes part of the ending; kept across reads, as the two can
+        // arrive apart.
+        let mut ends_cr = false;
         loop {
             let available = match self.reader.fill_buf() {
                 Ok(available) => available,
@@ -407,10 +429,10 @@ impl<R: BufRead> Lines<R> {
             };
             // Asked before `stop`, so a text ending right at it is whole.
             if available.is_empty() {
-                return Ok(if len > 0 { Next::Line } else { Next::End });
+                return Ok(if self.len > 0 { Next::Line } else { Next::End });
             }
             if self.read >= self.stop {
-                return Ok(Next::Stopped(len > 0));
+                return Ok(Next::Stopped(self.len > 0));
             }
             let room = usize::try_from(self.stop - self.read).unwrap_or(usize::MAX);
             let available = &available[..available.len().min(room)];
@@ -418,13 +440,20 @@ impl<R: BufRead> Lines<R> {
             let content = newline.unwrap_or(available.len());
             let kept = content.min(keep.saturating_sub(line.len()));
             line.extend_from_slice(&available[..kept]);
-            len += content;
+            self.len += content;
+            if content > 0 {
+                ends_cr = available[content - 1] == b'\r';
+            }
             let taken = newline.map_or(content, |i| i + 1);
             self.reader.consume(taken);
             self.read += taken as u64;
             if newline.is_some() {
-                if len == line.len() && line.last() == Some(&b'\r') {
-                    line.pop();
+                if ends_cr {
+                    self.len -= 1;
+                    // Kept only when the whole line was.
+                    if line.len() > self.len {
+                        line.pop();
+                    }
                 }
                 return Ok(Next::Line);
             }
@@ -450,15 +479,14 @@ fn read_text(
             MAX_TEXT_BYTES / (1024 * 1024)
         )
     };
-    // A character is at most four bytes, and an invalid byte one
-    // character, so this many bytes of a line longer than the cut are
-    // always more than `max_line_chars` characters: it is cut as if read
-    // whole.
-    let keep = config.max_line_chars.saturating_mul(4).saturating_add(4);
+    // Any line that fits the budget is kept whole, and a line that does
+    // not keeps enough for its excerpt: a character is at most four bytes.
+    let keep = config.max_bytes.max(EXCERPT_CHARS * 4);
     let mut lines = Lines {
         reader,
         read: 0,
         stop: MAX_TEXT_BYTES,
+        len: 0,
     };
     let mut line = Vec::new();
     // Whole lines read, and how many there are once the end is reached.
@@ -498,32 +526,35 @@ fn read_text(
         };
         seen += 1;
         let text = String::from_utf8_lossy(&line);
-        let shown = match text.char_indices().nth(config.max_line_chars) {
-            Some((cut, _)) => format!(
-                "{}... (line truncated to {} chars)",
-                &text[..cut],
-                config.max_line_chars
-            ),
-            None => text.into_owned(),
-        };
-        let entry = format!("{seen}: {shown}\n");
-        if out.len() + entry.len() > config.max_bytes {
+        let prefix = format!("{seen}: ");
+        let whole = line.len() == lines.len;
+        let entry_len = prefix.len() + if whole { text.len() } else { lines.len } + 1;
+        if out.len() + entry_len > config.max_bytes {
+            // A line is never cut to fit: the model could not edit it.
             if !out.is_empty() {
                 break;
             }
-            // A first line past the whole budget still goes out, cut, or
-            // the read makes no progress and tells the model to continue
-            // from the line it is on.
-            let cut = entry.floor_char_boundary(config.max_bytes);
-            out.push_str(entry[..cut].trim_end_matches('\n'));
+            // One that no page holds still goes out as an excerpt, or the
+            // read makes no progress and tells the model to continue from
+            // the line it is on.
+            let end = text
+                .char_indices()
+                .nth(EXCERPT_CHARS)
+                .map_or(text.len(), |(i, _)| i);
+            let excerpt = &text[..text.floor_char_boundary(end.min(config.max_bytes))];
+            // A line cut at the input cap is longer than what was read.
+            let more = if cut { "more than " } else { "" };
             out.push_str(&format!(
-                "... (line truncated to {} bytes)\n",
-                config.max_bytes
+                "{prefix}{excerpt}\n(Line {seen} is {more}{}, too large to read whole: only its first {} characters are shown.)\n",
+                size(lines.len as u64),
+                excerpt.chars().count()
             ));
             last = seen;
             break;
         }
-        out.push_str(&entry);
+        out.push_str(&prefix);
+        out.push_str(&text);
+        out.push('\n');
         last = seen;
         if cut {
             break;
@@ -540,7 +571,15 @@ fn read_text(
                     total = Some(seen);
                     break;
                 }
-                Next::Stopped(_) => break,
+                // A line the cap cuts still starts before it, where an
+                // offset can reach.
+                Next::Stopped(cut) => {
+                    if cut {
+                        seen += 1;
+                        cut_at_cap = true;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -641,7 +680,39 @@ mod tests {
         let out = read.call(json!({ "filePath": "a.txt" }), &ctx).await;
         assert_eq!(
             out,
-            Ok("1: abcdefghi... (line truncated to 12 bytes)\n\n(Showing lines 1-1 of 2. Use offset=2 to continue.)".to_string())
+            Ok("1: abcdefghijkl\n(Line 1 is 16 bytes, too large to read whole: only its first 12 characters are shown.)\n\n(Showing lines 1-1 of 2. Use offset=2 to continue.)".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_line_reads_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let long = "a".repeat(5_000);
+        std::fs::write(dir.path().join("a.txt"), format!("{long}\nx\n")).expect("write");
+        let out = read(dir.path(), json!({ "filePath": "a.txt" })).await;
+        assert_eq!(out, Ok(format!("1: {long}\n2: x\n")));
+    }
+
+    #[tokio::test]
+    async fn a_line_over_the_budget_is_an_excerpt_with_its_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let long = "a".repeat(60_000);
+        std::fs::write(dir.path().join("a.txt"), format!("short\n{long}\nlast\n")).expect("write");
+
+        // The page ends before the line rather than cutting it.
+        let first = read(dir.path(), json!({ "filePath": "a.txt" })).await;
+        assert_eq!(
+            first,
+            Ok("1: short\n\n(Showing lines 1-1 of 3. Use offset=2 to continue.)".to_string())
+        );
+
+        let at = read(dir.path(), json!({ "filePath": "a.txt", "offset": 2 })).await;
+        assert_eq!(
+            at,
+            Ok(format!(
+                "2: {}\n(Line 2 is 59 KB, too large to read whole: only its first 2000 characters are shown.)\n\n(Showing lines 2-2 of 3. Use offset=3 to continue.)",
+                "a".repeat(EXCERPT_CHARS)
+            ))
         );
     }
 
@@ -817,11 +888,13 @@ mod tests {
             reader: BufReader::new(Cursor::new(long)),
             read: 0,
             stop: MAX_TEXT_BYTES,
+            len: 0,
         };
         let mut line = Vec::new();
 
         assert!(matches!(lines.next(&mut line, 100), Ok(Next::Line)));
         assert_eq!(line.len(), 100);
+        assert_eq!(lines.len, 10 * 1024 * 1024);
         assert!(
             line.capacity() < 64 * 1024,
             "{} bytes held",
@@ -832,22 +905,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn crlf_endings_and_long_lines_read_as_before() {
+    async fn crlf_endings_read_as_before() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("a.txt"), "ab\r\nabcdefgh\r\nc\r").expect("write");
-        let ctx = ToolContext::new(dir.path().to_path_buf());
-        let read = Read::new(
-            ReadConfig {
-                max_line_chars: 3,
-                ..ReadConfig::default()
-            },
-            crate::post_write::lsp_off(),
-        );
-        let out = read.call(json!({ "filePath": "a.txt" }), &ctx).await;
-        assert_eq!(
-            out,
-            Ok("1: ab\n2: abc... (line truncated to 3 chars)\n3: c\r\n".to_string())
-        );
+        let out = read(dir.path(), json!({ "filePath": "a.txt" })).await;
+        assert_eq!(out, Ok("1: ab\n2: abcdefgh\n3: c\r\n".to_string()));
+    }
+
+    #[test]
+    fn a_crlf_ending_split_across_reads_is_not_part_of_the_line() {
+        // A buffer of four bytes ends between the `\r` and the `\n`.
+        let mut lines = Lines {
+            reader: BufReader::with_capacity(4, Cursor::new(b"abc\r\nd".to_vec())),
+            read: 0,
+            stop: MAX_TEXT_BYTES,
+            len: 0,
+        };
+        let mut line = Vec::new();
+        assert!(matches!(lines.next(&mut line, 100), Ok(Next::Line)));
+        assert_eq!((line.as_slice(), lines.len), (b"abc".as_slice(), 3));
+        // Kept in part, the line still counts without its ending.
+        let mut lines = Lines {
+            reader: BufReader::new(Cursor::new(b"abcdef\r\n".to_vec())),
+            read: 0,
+            stop: MAX_TEXT_BYTES,
+            len: 0,
+        };
+        assert!(matches!(lines.next(&mut line, 2), Ok(Next::Line)));
+        assert_eq!((line.as_slice(), lines.len), (b"ab".as_slice(), 6));
     }
 
     #[tokio::test]
@@ -883,17 +968,27 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = past_the_cap(dir.path());
 
+        // The line the cap cuts is too large for the page after the first.
         let out = read(dir.path(), json!({ "filePath": "a.txt" }))
             .await
             .expect("read");
         assert!(
-            out.contains("\n2: two\0\0"),
+            out.ends_with("\n\n(Showing lines 1-1 of more than 1. Use offset=2 to continue.)"),
+            "{}",
+            &out[out.len().saturating_sub(100)..]
+        );
+        let out = read(dir.path(), json!({ "filePath": "a.txt", "offset": 2 }))
+            .await
+            .expect("read");
+        assert!(
+            out.starts_with("2: two\0\0"),
             "{}",
             &out[..out.len().min(40)]
         );
         assert!(
-            out.ends_with("\n\n(Showing lines 1-2. The read tool stops 64 MiB into a file; use bash (tail, sed) for what follows.)"),
-            "{out}"
+            out.ends_with("\n(Line 2 is more than 64.0 MB, too large to read whole: only its first 2000 characters are shown.)\n\n(Showing lines 2-2. The read tool stops 64 MiB into a file; use bash (tail, sed) for what follows.)"),
+            "{}",
+            &out[out.len().saturating_sub(300)..]
         );
         let deep = read(dir.path(), json!({ "filePath": "a.txt", "offset": 3 })).await;
         assert_eq!(
@@ -910,8 +1005,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         past_the_cap(dir.path());
         let ctx = ToolContext::new(dir.path().to_path_buf());
-        // Room for the first line, cut to its 2000 characters, not the
-        // second.
+        // Room for neither line: the first is shown as its excerpt.
         let read = Read::new(
             ReadConfig {
                 max_bytes: 3000,
@@ -928,9 +1022,10 @@ mod tests {
         assert!(out.starts_with("1: aaa"), "{}", &out[..out.len().min(40)]);
         assert!(
             out.ends_with(
-                "chars)\n\n(Showing lines 1-1 of more than 1. Use offset=2 to continue.)"
+                "\n(Line 1 is 8 KB, too large to read whole: only its first 2000 characters are shown.)\n\n(Showing lines 1-1 of more than 1. Use offset=2 to continue.)"
             ),
-            "{out}"
+            "{}",
+            &out[out.len().saturating_sub(300)..]
         );
     }
 

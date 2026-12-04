@@ -1,9 +1,10 @@
 //! Cutting tool output down to what the model can take in. A fetched page
-//! keeps its head, where the content is; a run of a command keeps its tail,
-//! where the errors are, as it arrives (`process::Tail`).
+//! keeps its head, where the content is; a run of a command keeps its start
+//! and its end, where the first error and the summary are, as it arrives
+//! (`process::Ends`).
 
-/// Longer output than this keeps only one end: bash's `max_output_chars`
-/// defaults to it, webfetch always uses it.
+/// The most output a tool returns: bash's `max_output_chars` defaults to
+/// it, and webfetch and grep's matches stop at it.
 pub(crate) const MAX_CHARS: usize = 30_000;
 
 /// The first `max_chars` of `text`, with a note on how much was cut.

@@ -11,7 +11,7 @@ use self::rtk::Rtk;
 use crate::{
     command_output::Cleaner,
     output,
-    process::{self, MIN_TIMEOUT_MS, Outcome, Receiver, Tail},
+    process::{self, Ends, MIN_TIMEOUT_MS, Outcome, Receiver},
 };
 
 /// Told to the model when rtk rewrites its commands, so it can follow the
@@ -40,7 +40,7 @@ pub struct BashConfig {
     pub default_timeout_ms: u64,
     /// Caps the `timeout_ms` the model asks for.
     pub max_timeout_ms: u64,
-    /// Longer output keeps only its tail.
+    /// Longer output keeps only its start and its end, half each.
     pub max_output_chars: usize,
     /// Pass the model's commands through `rtk rewrite` when rtk is on PATH,
     /// to compress their output.
@@ -113,10 +113,35 @@ impl Bash {
     }
 }
 
+/// Unknown arguments are refused rather than ignored: a `cwd` dropped
+/// silently runs the command in the wrong directory.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Args {
     command: String,
     timeout_ms: Option<u64>,
+    /// For the user watching; the schema asks for it, so it is taken.
+    #[serde(default, rename = "description")]
+    _description: Option<String>,
+}
+
+/// Models pass a directory to run in, which bash does not take: each
+/// command starts in the working directory, so the error shows the `cd`
+/// that does it.
+fn reject_workdir(args: &serde_json::Value) -> Result<(), String> {
+    for key in ["cwd", "workdir"] {
+        if let Some(dir) = args.get(key) {
+            let dir = dir.as_str().unwrap_or("<dir>");
+            let command = args
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("<command>");
+            return Err(format!(
+                "bash takes no {key}; to run in another directory, make the command `cd {dir} && {command}`"
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Tool for Bash {
@@ -156,6 +181,7 @@ impl Tool for Bash {
     ) -> BoxFuture<'a, ToolResult> {
         async move {
             crate::process::reject_old_timeout(&args)?;
+            reject_workdir(&args)?;
             let args: Args = nth_protocol::parse_args(args)?;
             let limit = self.limit(args.timeout_ms, ctx.tool_timeout);
             let max_chars = self.config.max_output_chars;
@@ -172,18 +198,19 @@ impl Tool for Bash {
                 .map_err(|e| format!("failed to start bash: {e}"))?;
             let mut stdout = child.stdout.take().ok_or("bash stdout is not piped")?;
 
-            // Streamed before it goes into the ring, so the chat shows all
-            // of it while the model is shown the tail.
-            let mut shown = Shown {
-                streamed: Streamed::new(&ctx.output),
-                ring: Tail::new(max_chars),
-            };
+            // Streamed before it is kept, so the chat shows all of it
+            // while the model is shown its ends.
+            let mut shown = Shown::new(&ctx.output, max_chars);
             let timeout = (!self.untimed).then(|| Duration::from_millis(limit.ms));
             let outcome = process::run_to_exit(&mut child, &mut stdout, timeout, &mut shown).await;
-            let Shown { mut streamed, mut ring } = shown;
+            let Shown {
+                mut streamed,
+                mut kept,
+                ..
+            } = shown;
             streamed.finish().await;
 
-            let mut out = ring.text();
+            let mut out = kept.text();
             let status = match outcome {
                 Outcome::Exited(status) => status,
                 Outcome::TimedOut => {
@@ -203,10 +230,17 @@ impl Tool for Bash {
                     return Err(out);
                 }
             };
-            match status.code() {
-                Some(0) => {}
-                Some(code) => out.push_str(&format!("\n\n(exit code {code})")),
-                None => out.push_str("\n\n(killed by signal)"),
+            let failed = match status.code() {
+                Some(0) => None,
+                Some(code) => Some(format!("(exit code {code})")),
+                None => Some("(killed by signal)".to_string()),
+            };
+            // An empty result reads as if the call went missing.
+            match failed {
+                Some(failed) if out.is_empty() => out = failed,
+                Some(failed) => out.push_str(&format!("\n\n{failed}")),
+                None if out.is_empty() => out.push_str("(no output)"),
+                None => {}
             }
             if let Some(rewritten) = &rewritten {
                 let note = format!("\n\n(ran as `{rewritten}`)");
@@ -219,17 +253,29 @@ impl Tool for Bash {
     }
 }
 
-/// Where a command's output goes: all of it to the chat, its tail to the
-/// model.
+/// Where a command's output goes, cleaned once for both: all of it to the
+/// chat, its ends to the model.
 struct Shown<'a> {
+    cleaner: Cleaner,
     streamed: Streamed<'a>,
-    ring: Tail,
+    kept: Ends,
+}
+
+impl<'a> Shown<'a> {
+    fn new(sink: &'a OutputSink, max_chars: usize) -> Self {
+        Self {
+            cleaner: Cleaner::default(),
+            streamed: Streamed::new(sink),
+            kept: Ends::new(max_chars),
+        }
+    }
 }
 
 impl Receiver for Shown<'_> {
     async fn receive(&mut self, bytes: &[u8]) {
-        self.streamed.push(bytes).await;
-        self.ring.push(bytes);
+        let clean = self.cleaner.push(bytes);
+        self.kept.push_clean(&clean);
+        self.streamed.push(&clean).await;
     }
 }
 
@@ -238,13 +284,12 @@ impl Receiver for Shown<'_> {
 /// still shows as it runs, and is never held whole.
 const STREAM_FLUSH: usize = 8 * 1024;
 
-/// Streams the output as it arrives, in whole lines where it can. The
-/// cleaner only ever emits whole characters, so a multi-byte character
+/// Streams the cleaned output as it arrives, in whole lines where it can.
+/// The cleaner only ever emits whole characters, so a multi-byte character
 /// split across two reads is never sent in halves.
 struct Streamed<'a> {
     sink: &'a OutputSink,
-    cleaner: Cleaner,
-    /// Cleaned output not sent yet: the start of a line.
+    /// Output not sent yet: the start of a line.
     pending: Vec<u8>,
 }
 
@@ -252,16 +297,15 @@ impl<'a> Streamed<'a> {
     fn new(sink: &'a OutputSink) -> Self {
         Self {
             sink,
-            cleaner: Cleaner::default(),
             pending: Vec::new(),
         }
     }
 
-    /// Sends the complete lines the bytes finish. Awaiting a full channel
-    /// pauses reading the command's output, which is the backpressure we
-    /// want.
+    /// Sends the complete lines the cleaned bytes finish. Awaiting a full
+    /// channel pauses reading the command's output, which is the
+    /// backpressure we want.
     async fn push(&mut self, bytes: &[u8]) {
-        self.pending.extend(self.cleaner.push(bytes));
+        self.pending.extend_from_slice(bytes);
         let end = match self.pending.iter().rposition(|&b| b == b'\n') {
             Some(newline) => newline + 1,
             None if self.pending.len() >= STREAM_FLUSH => self.pending.len(),
@@ -358,14 +402,15 @@ mod tests {
     async fn never_splits_a_character_across_sends() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let sink = OutputSink::new(tx, "1".into());
-        let mut streamed = Streamed::new(&sink);
-        streamed.push(&[b'a', 0xe2, 0x82]).await;
+        let mut shown = Shown::new(&sink, 100);
+        shown.receive(&[b'a', 0xe2, 0x82]).await;
         assert!(rx.try_recv().is_err());
-        streamed.push(&[0xac, b'\n', b'b']).await;
+        shown.receive(&[0xac, b'\n', b'b']).await;
         assert_eq!(next_text(&mut rx).await, "a€\n");
         assert!(rx.try_recv().is_err());
-        streamed.finish().await;
+        shown.streamed.finish().await;
         assert_eq!(next_text(&mut rx).await, "b");
+        assert_eq!(shown.kept.text(), "a€\nb");
     }
 
     #[tokio::test]
@@ -391,48 +436,46 @@ mod tests {
         assert_eq!(streamed.pending, b"par");
     }
 
-    /// A ring that remembers the most it ever held.
+    /// Ends that remember the most they ever held.
     struct Peak {
-        ring: Tail,
+        kept: Ends,
         peak: usize,
     }
 
     impl Receiver for Peak {
         async fn receive(&mut self, bytes: &[u8]) {
-            self.ring.push(bytes);
-            self.peak = self.peak.max(self.ring.len());
+            self.kept.push(bytes);
+            self.peak = self.peak.max(self.kept.len());
         }
     }
 
     #[tokio::test]
-    async fn a_chatty_command_keeps_only_its_tail_in_memory() {
+    async fn a_chatty_command_keeps_only_its_ends_in_memory() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut child = process::shell("yes | head -c 52428800", dir.path(), "")
+        let mut child = process::shell("yes | head -c 8388608", dir.path(), "")
             .stdout(Stdio::piped())
             .spawn()
             .expect("spawn");
         let mut stdout = child.stdout.take().expect("piped");
         let mut peak = Peak {
-            ring: Tail::new(1_000),
+            kept: Ends::new(1_000),
             peak: 0,
         };
         let outcome =
             process::run_to_exit(&mut child, &mut stdout, Some(DEADLINE), &mut peak).await;
-        let Peak { mut ring, peak } = peak;
+        let Peak { mut kept, peak } = peak;
         assert!(
             matches!(&outcome, Outcome::Exited(status) if status.success()),
             "{outcome:?}"
         );
         assert!(peak <= 4_000, "held {peak} bytes");
+        let half = "y\n".repeat(250);
         assert_eq!(
-            ring.text(),
-            format!(
-                "...output truncated, showing the last 1000 characters...\n{}",
-                "y\n".repeat(500)
-            )
+            kept.text(),
+            format!("{half}[… 8387608 chars cut …]\n{half}")
         );
 
-        // The tool shows the model the same tail.
+        // The tool shows the model the same ends.
         let ctx = ToolContext::new(dir.path().to_path_buf());
         let bash = Bash::new(BashConfig {
             max_output_chars: 1_000,
@@ -445,13 +488,50 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert_eq!(
-            out,
-            Ok(format!(
-                "...output truncated, showing the last 1000 characters...\n{}",
-                "y\n".repeat(500)
-            ))
+        assert_eq!(out, Ok(format!("{half}[… 1047576 chars cut …]\n{half}")));
+    }
+
+    #[tokio::test]
+    async fn long_output_keeps_its_start_and_end() {
+        // About 109k characters: past the cap at both ends.
+        let out = bash(json!({ "command": "seq 1 20000", "description": "t" }))
+            .await
+            .expect("bash");
+        assert!(out.starts_with("1\n2\n3\n"), "{}", &out[..20]);
+        assert!(
+            out.ends_with("\n19999\n20000\n"),
+            "{}",
+            &out[out.len() - 20..]
         );
+        let marker = out
+            .lines()
+            .find(|line| line.starts_with("[… "))
+            .expect("a cut marker");
+        assert!(marker.ends_with(" chars cut …]"), "{marker}");
+        assert!(out.chars().count() <= output::MAX_CHARS + marker.len() + 2);
+    }
+
+    #[tokio::test]
+    async fn a_silent_success_says_there_was_no_output() {
+        let out = bash(json!({ "command": "true", "description": "t" })).await;
+        assert_eq!(out, Ok("(no output)".to_string()));
+        // A failure says so itself.
+        let out = bash(json!({ "command": "exit 2", "description": "t" })).await;
+        assert_eq!(out, Ok("(exit code 2)".to_string()));
+    }
+
+    #[tokio::test]
+    async fn arguments_it_does_not_take_are_refused() {
+        for key in ["cwd", "workdir"] {
+            let out = bash(json!({ "command": "ls", key: "/tmp", "description": "t" })).await;
+            let err = out.expect_err("refused");
+            assert!(err.contains("cd /tmp && ls"), "{err}");
+        }
+        let out = bash(json!({ "command": "true", "env": {} })).await;
+        assert!(out.is_err_and(|e| e.contains("env")));
+        // `description` is in the schema, so it is taken.
+        let out = bash(json!({ "command": "echo hi", "description": "t" })).await;
+        assert_eq!(out, Ok("hi\n".to_string()));
     }
 
     #[tokio::test]
@@ -522,10 +602,7 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert_eq!(
-            out,
-            Ok("...output truncated, showing the last 3 characters...\ndef".to_string())
-        );
+        assert_eq!(out, Ok("ab\n[… 3 chars cut …]\nf".to_string()));
         let out = bash
             .call(json!({ "command": "sleep 5", "description": "t" }), &ctx)
             .await;

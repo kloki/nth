@@ -4,6 +4,7 @@
 - Set literal to search for exact text and caseSensitive to false for case-insensitive matching.
 - Filter files by pattern with the include parameter (eg. "*.js", "*.{ts,tsx}")
 - Returns file paths and line numbers with matching lines, most recently modified files first
+- A line longer than 2000 characters shows only the part around its first match. At most 100 matches, and about 30,000 characters, are shown; the result says how many of the matches it shows
 - Skips binary files, files larger than 10 MiB and files ignored by .gitignore
 - Stops after searching 50,000 files or counting 10,000 matches, and says so; narrow the path or pattern then
 - Use this tool when you need to find files containing specific patterns
