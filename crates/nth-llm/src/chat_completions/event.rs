@@ -215,7 +215,11 @@ pub(super) fn parse_line(line: &str) -> Result<Vec<Event>, Error> {
             Some(message) => message.to_string(),
             None => error.to_string(),
         };
-        return Err(provider_error(message, error_status(&error)));
+        return Err(provider_error(
+            message,
+            error_status(&error),
+            &crate::http::error_codes(&error),
+        ));
     }
     events.extend(chunk.usage.map(Event::Usage));
     let Some(choice) = chunk.choices.into_iter().flatten().next() else {

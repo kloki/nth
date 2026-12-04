@@ -14,7 +14,7 @@ use super::{Error, chatgpt, images, listing};
 use crate::{
     auth::{Auth, Credentials},
     catalog::{self, Catalog, Snapshot, Wire},
-    chat_completions, messages, responses, stream,
+    chat_completions, http, messages, responses, stream,
 };
 
 /// An endpoint that can sign its requests: a configured one whose key is
@@ -253,18 +253,19 @@ impl Endpoint {
             },
             None => request,
         };
+        let wait = http::response_timeout(known.and_then(|k| k.family.as_deref()));
         match wire {
             Wire::ChatCompletions => {
                 let cache_key = self.takes_cache_key(catalog).then_some(request.session_id);
-                self.chat.stream(request, cache_key, &auth).await
+                self.chat.stream(request, cache_key, &auth, wait).await
             }
-            Wire::Messages => self.messages.stream(request, known, &auth).await,
+            Wire::Messages => self.messages.stream(request, known, &auth, wait).await,
             Wire::Responses => {
                 // A model listed with efforts reasons, whatever the
                 // catalogue says, or whether it knows the model at all.
                 let reasons = listed.is_some_and(|e| !e.is_empty())
                     || known.and_then(|m| m.reasoning).unwrap_or(false);
-                self.responses.stream(request, reasons, &auth).await
+                self.responses.stream(request, reasons, &auth, wait).await
             }
         }
     }
