@@ -1,6 +1,6 @@
 //! Running shell commands so that everything they start can be killed:
 //! shared by bash and the worktree setup script, which wait for their
-//! command (`run_to_exit`, keeping a `Tail` of what it printed), and
+//! command (`run_to_exit`, keeping the `Ends` of what it printed), and
 //! monitor, which leaves its command running.
 
 use std::{
@@ -17,7 +17,7 @@ use tokio::{
     process::{Child, Command},
 };
 
-use crate::command_output;
+use crate::command_output::Cleaner;
 
 /// The shortest timeout bash and monitor accept from the model. A `0` is
 /// a mistake, not a wish to kill the command before it starts.
@@ -92,89 +92,150 @@ fn kill_pid_group(pid: u32) {
 /// How much of a command's output one read takes.
 const CHUNK: usize = 64 * 1024;
 
-/// The end of a command's output, all the model is shown of it, kept as
-/// it arrives: a chatty command holds at most `cap` bytes in memory, not
-/// everything it printed before the cut.
-pub(crate) struct Tail {
-    buf: VecDeque<u8>,
-    /// Bytes, enough for `max_chars` characters of any width.
-    cap: usize,
-    max_chars: usize,
-    dropped: u64,
+/// The start and the end of a command's output, all the model is shown
+/// of it, about half each: a compiler's first error is at the start, the
+/// summary at the end. Kept as it arrives and cleaned of escapes on the
+/// way in, so a chatty command holds at most `max_chars` characters in
+/// memory, not everything it printed between them.
+pub(crate) struct Ends {
+    cleaner: Cleaner,
+    /// The first characters, whole: the cleaner only emits whole ones.
+    head: Vec<u8>,
+    head_chars: usize,
+    head_max: usize,
+    /// The last characters, after `head`.
+    tail: VecDeque<u8>,
+    tail_chars: usize,
+    tail_max: usize,
+    /// Characters dropped between the two.
+    cut: u64,
+    /// Whether the last character dropped was a line end, so `tail`
+    /// starts on a whole line.
+    on_line: bool,
 }
 
-impl Tail {
+impl Ends {
     pub(crate) fn new(max_chars: usize) -> Self {
-        let cap = max_chars.saturating_mul(4).max(4);
+        let tail_max = max_chars / 2;
         Self {
-            buf: VecDeque::new(),
-            cap,
-            max_chars,
-            dropped: 0,
+            cleaner: Cleaner::default(),
+            head: Vec::new(),
+            head_chars: 0,
+            head_max: max_chars - tail_max,
+            tail: VecDeque::new(),
+            tail_chars: 0,
+            tail_max,
+            cut: 0,
+            on_line: false,
         }
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) {
-        // A chunk larger than the whole ring replaces it: copying the bytes
-        // it would push straight out again is wasted work.
-        let bytes = match bytes.len().checked_sub(self.cap) {
-            Some(skip) => {
-                self.dropped += (self.buf.len() + skip) as u64;
-                self.buf.clear();
-                &bytes[skip..]
-            }
-            None => bytes,
-        };
-        self.buf.extend(bytes);
-        let excess = self.buf.len().saturating_sub(self.cap);
-        if excess > 0 {
-            self.buf.drain(..excess);
-            self.dropped += excess as u64;
+        let clean = self.cleaner.push(bytes);
+        self.push_clean(&clean);
+    }
+
+    /// Keeps output already through a `Cleaner`, for a caller that cleans
+    /// it for something else too.
+    pub(crate) fn push_clean(&mut self, clean: &[u8]) {
+        let mut rest = clean;
+        if self.head_chars < self.head_max {
+            let room = self.head_max - self.head_chars;
+            let taken = skip_chars(rest.iter(), room);
+            self.head_chars += chars(&rest[..taken]);
+            self.head.extend_from_slice(&rest[..taken]);
+            rest = &rest[taken..];
         }
-        // Start on a character, so the model never sees half of one. Only
-        // after a cut: output that starts mid-character came that way.
-        if self.dropped > 0 {
-            while self.buf.front().is_some_and(|&b| b & 0xC0 == 0x80) {
-                self.buf.pop_front();
-                self.dropped += 1;
-            }
+        if rest.is_empty() {
+            return;
+        }
+        let count = chars(rest);
+        // More than the whole tail replaces it: copying what would only be
+        // pushed straight out again is wasted work.
+        if count >= self.tail_max {
+            let over = count - self.tail_max;
+            let skip = skip_chars(rest.iter(), over);
+            self.on_line = match skip {
+                0 => self.tail.back() == Some(&b'\n'),
+                _ => rest[skip - 1] == b'\n',
+            };
+            self.cut += (self.tail_chars + over) as u64;
+            self.tail.clear();
+            self.tail.extend(&rest[skip..]);
+            self.tail_chars = self.tail_max;
+            return;
+        }
+        self.tail.extend(rest);
+        self.tail_chars += count;
+        let over = self.tail_chars.saturating_sub(self.tail_max);
+        if over > 0 {
+            let bytes = skip_chars(self.tail.iter(), over);
+            self.on_line = self.tail[bytes - 1] == b'\n';
+            self.tail.drain(..bytes);
+            self.tail_chars -= over;
+            self.cut += over as u64;
         }
     }
 
+    /// Bytes held.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.buf.len()
+        self.head.len() + self.tail.len()
     }
 
-    /// What the model is shown: the kept output without its escapes, cut
-    /// to `max_chars`, with a note when anything was left out.
+    /// What the model is shown: all the output when it fits, or else its
+    /// start and end with a marker saying how much was cut between them.
     pub(crate) fn text(&mut self) -> String {
-        let clean = command_output::clean(self.buf.make_contiguous());
-        let count = clean.chars().count();
-        if self.dropped == 0 && count <= self.max_chars {
-            return clean;
+        let head = String::from_utf8_lossy(&self.head);
+        let tail = String::from_utf8_lossy(self.tail.make_contiguous());
+        if self.cut == 0 {
+            return format!("{head}{tail}");
         }
-        let skip = count.saturating_sub(self.max_chars);
-        let start = clean
-            .char_indices()
-            .nth(skip)
-            .map_or(clean.len(), |(i, _)| i);
-        let mut shown = &clean[start..];
-        // A cut, by the ring or by characters, leaves half a line at the
-        // front (after a ring cut maybe the rest of an escape, showing as
-        // text): start at the next whole line, unless the cut already fell
-        // on one or nothing visible follows, so the model is never left
-        // with nothing.
-        let on_a_line = start > 0 && clean.as_bytes()[start - 1] == b'\n';
-        if !on_a_line
-            && let Some(newline) = shown.find('\n')
-            && !shown[newline + 1..].trim().is_empty()
-        {
-            shown = &shown[newline + 1..];
-        }
-        let shown_count = shown.chars().count();
-        format!("...output truncated, showing the last {shown_count} characters...\n{shown}")
+        // Each end is cut back to a whole line, unless that would lose
+        // more than half of it, as one long line would.
+        let shown_head = match head.rfind('\n') {
+            Some(newline) if newline + 1 > head.len() / 2 => &head[..=newline],
+            _ => &head[..],
+        };
+        let shown_tail = match tail.find('\n') {
+            Some(newline) if !self.on_line && newline + 1 < tail.len() / 2 => &tail[newline + 1..],
+            _ => &tail[..],
+        };
+        let cut = self.cut
+            + (head.chars().count() - shown_head.chars().count()) as u64
+            + (tail.chars().count() - shown_tail.chars().count()) as u64;
+        let gap = if shown_head.is_empty() || shown_head.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        format!("{shown_head}{gap}[… {cut} chars cut …]\n{shown_tail}")
     }
+}
+
+/// Characters in `bytes`, valid UTF-8.
+fn chars(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| !is_continuation(b)).count()
+}
+
+/// How many bytes the first `n` characters of valid UTF-8 take.
+fn skip_chars<'a>(bytes: impl Iterator<Item = &'a u8>, n: usize) -> usize {
+    let mut starts = 0;
+    let mut len = 0;
+    for &b in bytes {
+        if !is_continuation(b) {
+            if starts == n {
+                return len;
+            }
+            starts += 1;
+        }
+        len += 1;
+    }
+    len
+}
+
+fn is_continuation(byte: u8) -> bool {
+    byte & 0xC0 == 0x80
 }
 
 /// What `run_to_exit` hands a command's output to as it arrives. A trait
@@ -184,7 +245,7 @@ pub(crate) trait Receiver {
     fn receive(&mut self, bytes: &[u8]) -> impl Future<Output = ()> + Send;
 }
 
-impl Receiver for Tail {
+impl Receiver for Ends {
     fn receive(&mut self, bytes: &[u8]) -> impl Future<Output = ()> + Send {
         self.push(bytes);
         std::future::ready(())
@@ -314,97 +375,58 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_tail_keeps_the_last_bytes_and_counts_the_rest() {
-        // Room for 2 characters is 8 bytes.
-        let mut tail = Tail::new(2);
-        tail.push(b"abcdef");
-        assert_eq!(
-            tail.text(),
-            "...output truncated, showing the last 2 characters...\nef"
-        );
-        tail.push(b"ghij");
-        assert_eq!(tail.len(), 8);
-        assert_eq!(
-            tail.text(),
-            "...output truncated, showing the last 2 characters...\nij"
-        );
-        // A chunk larger than the ring replaces it.
-        tail.push(b"0123456789xy");
-        assert_eq!(tail.len(), 8);
-        assert_eq!(
-            tail.text(),
-            "...output truncated, showing the last 2 characters...\nxy"
-        );
+    fn ends_keep_the_start_and_the_end_and_count_the_cut() {
+        let mut ends = Ends::new(4);
+        ends.push(b"abcdef");
+        assert_eq!(ends.text(), "ab\n[… 2 chars cut …]\nef");
+        ends.push(b"ghij");
+        assert_eq!(ends.len(), 4);
+        assert_eq!(ends.text(), "ab\n[… 6 chars cut …]\nij");
+        // A chunk larger than the tail replaces it.
+        ends.push(b"0123456789xy");
+        assert_eq!(ends.len(), 4);
+        assert_eq!(ends.text(), "ab\n[… 18 chars cut …]\nxy");
     }
 
     #[test]
-    fn a_tail_starts_on_a_character() {
-        // Room for 1 character is 4 bytes: the cut lands inside the é.
-        let mut tail = Tail::new(1);
-        tail.push("aé€".as_bytes());
-        assert_eq!(tail.len(), 3);
-        assert_eq!(
-            tail.text(),
-            "...output truncated, showing the last 1 characters...\n€"
-        );
+    fn output_that_fits_is_kept_whole() {
+        let mut ends = Ends::new(10);
+        ends.push(b"abc");
+        ends.push(b"defghij");
+        assert_eq!(ends.text(), "abcdefghij");
     }
 
     #[test]
-    fn a_cut_tail_starts_at_a_whole_line() {
-        // Output that is mostly escapes, so the front of the ring is within
-        // the characters shown, and a cut that lands inside `\x1b[31m`.
-        let mut tail = Tail::new(output::MAX_CHARS);
-        let cap = output::MAX_CHARS * 4;
-        let line = "\x1b[32m€\x1b[0m\n";
-        let body = format!("{}abcdefghijk\n", line.repeat(9_229));
-        assert_eq!(body.len(), cap - "31mred\x1b[0m\n".len());
-        tail.push(&b"z\n".repeat(10));
-        tail.push(b"\x1b[31mred\x1b[0m\n");
-        tail.push(body.as_bytes());
-        assert_eq!(tail.len(), cap);
-
-        let shown = format!("{}abcdefghijk\n", "€\n".repeat(9_229));
-        assert_eq!(
-            tail.text(),
-            format!(
-                "...output truncated, showing the last {} characters...\n{shown}",
-                shown.chars().count()
-            )
-        );
+    fn ends_cut_on_characters() {
+        let mut ends = Ends::new(2);
+        ends.push("aé€".as_bytes());
+        assert_eq!(ends.len(), 4);
+        assert_eq!(ends.text(), "a\n[… 1 chars cut …]\n€");
     }
 
     #[test]
-    fn a_long_plain_output_starts_at_a_whole_line() {
-        // The ring holds 48 bytes, so the character cut to 12 lands inside
-        // `line 098`.
-        let mut tail = Tail::new(12);
+    fn escapes_are_dropped_before_counting() {
+        // Mostly escapes: counted raw, the start would be lost.
+        let mut ends = Ends::new(output::MAX_CHARS);
+        ends.push("\x1b[32m€\x1b[0m\n".repeat(20_000).as_bytes());
+        let half = "€\n".repeat(7_500);
+        assert_eq!(ends.text(), format!("{half}[… 10000 chars cut …]\n{half}"));
+    }
+
+    #[test]
+    fn a_long_plain_output_is_cut_on_whole_lines() {
+        let mut ends = Ends::new(24);
         for n in 0..100 {
-            tail.push(format!("line {n:03}\n").as_bytes());
+            ends.push(format!("line {n:03}\n").as_bytes());
         }
-        assert_eq!(
-            tail.text(),
-            "...output truncated, showing the last 9 characters...\nline 099\n"
-        );
+        assert_eq!(ends.text(), "line 000\n[… 882 chars cut …]\nline 099\n");
     }
 
     #[test]
-    fn a_tail_that_ends_in_escapes_still_shows_its_last_line() {
-        let mut tail = Tail::new(2);
-        tail.push(b"abcdefgh\n\x1b[0m");
-        assert_eq!(
-            tail.text(),
-            "...output truncated, showing the last 2 characters...\nh\n"
-        );
-    }
-
-    #[test]
-    fn a_cut_tail_without_a_later_line_keeps_its_last_line() {
-        let mut tail = Tail::new(2);
-        tail.push(b"0123456789abc\n");
-        assert_eq!(
-            tail.text(),
-            "...output truncated, showing the last 2 characters...\nc\n"
-        );
+    fn one_long_line_keeps_both_ends_of_it() {
+        let mut ends = Ends::new(4);
+        ends.push(b"abcdefgh\n");
+        assert_eq!(ends.text(), "ab\n[… 5 chars cut …]\nh\n");
     }
 
     /// Passes the command's output on until some has arrived, then fails as
@@ -445,8 +467,8 @@ pub(crate) mod tests {
             seen: false,
         };
 
-        let mut tail = Tail::new(100);
-        let outcome = run_to_exit(&mut child, &mut stdout, Some(DEADLINE), &mut tail).await;
+        let mut ends = Ends::new(100);
+        let outcome = run_to_exit(&mut child, &mut stdout, Some(DEADLINE), &mut ends).await;
 
         assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
         let pid = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
