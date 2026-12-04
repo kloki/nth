@@ -1,0 +1,1 @@
+Its tool calls were not executed because the output token limit (stop reason: length) was reached before you could complete their arguments. Break large payloads into smaller tool calls and reissue the calls with complete arguments.

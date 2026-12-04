@@ -6,6 +6,7 @@
 
 mod call;
 mod doom_loop;
+pub(crate) mod output_limit;
 mod repair;
 mod steer;
 mod stream;
@@ -25,6 +26,7 @@ use nth_protocol::{
     AssistantMessage, BoxError, ContextOverflow, Effort, Event, Message, Phase, Provider, Request,
     Tool, ToolContext, ToolSpec, Usage,
 };
+use stream::Streamed;
 pub(crate) use stream::{Retries, Stop};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -235,6 +237,8 @@ impl Turn<'_> {
         // same step overflowing again will not shrink. A later step may
         // overflow afresh, as opencode's per-step recovery allows.
         let mut replayed = false;
+        // Cut replies continued since the last reply that was not cut.
+        let mut continued = 0;
         while step < max_steps {
             // A conversation that reached the usable window is compacted
             // before another request is sent — including one a resumed
@@ -253,8 +257,8 @@ impl Turn<'_> {
             }
             let last = step + 1 == max_steps;
             self.publish_preview(Phase::PendingReply, last, *last_usage);
-            let reply = match self.stream_step(last, &specs, last_usage).await {
-                Ok(reply) => reply,
+            let Streamed { reply, cut } = match self.stream_step(last, &specs, last_usage).await {
+                Ok(streamed) => streamed,
                 Err(Stop::Cancelled(partial)) => {
                     if !partial.text.is_empty() || !partial.reasoning.is_empty() {
                         self.messages.push(Message::Assistant(partial));
@@ -290,6 +294,22 @@ impl Turn<'_> {
             }
             let calls = reply.tool_calls.clone();
             self.messages.push(Message::Assistant(reply));
+            // A reply cut at the output limit is rarely the answer the
+            // model meant, so it is asked to go on, a step like any other.
+            // Not on the last step, which has none left to go on in, nor
+            // once cancelled, which would leave the note unanswered.
+            let go_on = !last && !self.cancel.is_cancelled();
+            match cut {
+                Some(cut) if go_on && continued < output_limit::MAX_CONTINUATIONS => {
+                    continued += 1;
+                    let note = output_limit::note(cut.calls_dropped);
+                    self.messages.push(Message::User(note.clone()));
+                    emit(self.events, self.cancel, Event::Notice(note)).await;
+                    continue;
+                }
+                Some(_) => {}
+                None => continued = 0,
+            }
             if calls.is_empty() {
                 return Ok(());
             }

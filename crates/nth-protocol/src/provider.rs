@@ -189,6 +189,14 @@ pub enum StreamEvent {
     /// Emitted once the call's arguments are complete.
     ToolCall(ToolCall),
     Usage(Usage),
+    /// The reply stopped at the model's output token limit, after the note
+    /// saying so. The loop asks the model to go on, since a cut reply is
+    /// rarely the answer it meant to give. A cut reply's tool calls never
+    /// arrive, their arguments being partial; `calls_dropped` says it had
+    /// some, so the model knows to send them again.
+    Cut {
+        calls_dropped: bool,
+    },
 }
 
 /// Tokens one model reply used, as the provider reports them; added up,

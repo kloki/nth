@@ -228,6 +228,9 @@ fn body(text: &str, element: &str) -> String {
 pub enum NoticeSummary {
     /// A scheduled wakeup reached the session.
     Wakeup,
+    /// The loop asked the model to go on after a reply cut at its output
+    /// token limit.
+    OutputLimit,
     Curio {
         delivery: String,
         session: String,
@@ -277,15 +280,26 @@ const ELEMENTS: [&str; 6] = [
 ];
 
 /// Splits the notices off the front of a user message: what monitors,
-/// subagents and work items said, then what the user typed after it, if
+/// subagents and work items said, and the agent loop's note after a reply
+/// cut at the output limit, then what the user typed after it, if
 /// anything.
 pub fn split_notices(text: &str) -> (Vec<NoticeSummary>, &str) {
     let mut notices = Vec::new();
     let mut rest = text;
-    while let Some((element, after)) = ELEMENTS
-        .into_iter()
-        .find_map(|element| Some((element, rest.strip_prefix(&format!("<{element} "))?)))
-    {
+    loop {
+        // The agent loop's note after a cut reply is a reminder of its
+        // own, not one of the elements.
+        if let Some(next) = crate::agent_loop::output_limit::strip(rest) {
+            notices.push(NoticeSummary::OutputLimit);
+            rest = next.strip_prefix('\n').unwrap_or(next);
+            continue;
+        }
+        let Some((element, after)) = ELEMENTS
+            .into_iter()
+            .find_map(|element| Some((element, rest.strip_prefix(&format!("<{element} "))?)))
+        else {
+            break;
+        };
         let Some(tag_end) = after.find('>') else {
             break;
         };

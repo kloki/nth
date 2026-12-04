@@ -17,7 +17,10 @@ use super::{
     Done, Job, Parent, State, Status, SubagentEvent, SubagentId, TaskNotice, TaskOutcome,
     TaskStall, task_outcome,
 };
-use crate::{Error, FrontEnd, Session, Spend, agent_loop::settle_unanswered};
+use crate::{
+    Error, FrontEnd, Session, Spend,
+    agent_loop::{output_limit, settle_unanswered},
+};
 
 /// How long a turn has to end once it was cancelled, by its budget, a stop
 /// or a front-end that is gone, before the actor drops it. Cancelling is
@@ -554,17 +557,30 @@ async fn budget(timeout: Option<Duration>) {
 }
 
 /// The model's last answer: the message that ended the turn, since a turn
-/// ends when the model answers without tools.
+/// ends when the model answers without tools. A reply cut at the output
+/// limit and continued is part of it: the model was told not to repeat
+/// itself, so the last message alone would be the answer's tail.
 fn last_answer(session: &Session) -> String {
-    session
-        .messages
+    let messages = &session.messages;
+    let Some(end) = messages
         .iter()
-        .rev()
-        .find_map(|message| match message {
-            Message::Assistant(reply) => Some(reply.text.trim().to_string()),
-            _ => None,
-        })
-        .unwrap_or_default()
+        .rposition(|message| matches!(message, Message::Assistant(_)))
+    else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    let mut rest = &messages[..=end];
+    while let [before @ .., Message::Assistant(reply)] = rest {
+        parts.push(reply.text.trim());
+        match before {
+            [earlier @ .., Message::User(note)] if output_limit::strip(note) == Some("") => {
+                rest = earlier;
+            }
+            _ => break,
+        }
+    }
+    parts.reverse();
+    parts.join("\n\n")
 }
 
 /// `false` once the front-end is gone, when the actor should end: nobody
@@ -648,6 +664,28 @@ mod tests {
             "one notice, the latest silence"
         );
         assert!(subagents.is_running(id), "a stall stops nothing");
+    }
+
+    #[test]
+    fn the_answer_holds_the_replies_continued_after_a_cut() {
+        let reply = |text: &str| {
+            Message::Assistant(nth_protocol::AssistantMessage {
+                text: text.into(),
+                ..Default::default()
+            })
+        };
+        let note = output_limit::note(false);
+        let mut session = session();
+        session.messages = vec![
+            Message::User("go".into()),
+            reply("looking"),
+            Message::User("<task id=\"2\"/>".into()),
+            reply("first half [cut]"),
+            Message::User(note),
+            reply("second half"),
+        ];
+
+        assert_eq!(last_answer(&session), "first half [cut]\n\nsecond half");
     }
 
     /// The jobs of an actor whose registry still holds it, and so goes

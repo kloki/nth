@@ -173,6 +173,10 @@ impl Turn<'_> {
                 StreamEvent::ReasoningDelta(_) => {}
                 // No tools were offered, so none can arrive.
                 StreamEvent::ToolCall(_) => {}
+                // A summary cut at the limit is still the summary there
+                // is, its note saying where it stops; asking for more
+                // would only summarize the summary.
+                StreamEvent::Cut { .. } => {}
                 StreamEvent::Usage(usage) => {
                     self.spend.count(usage);
                     emit(events, cancel, Event::Usage(usage)).await;

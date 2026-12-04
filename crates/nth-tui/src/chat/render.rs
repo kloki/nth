@@ -158,6 +158,14 @@ fn render(entry: &Entry, cwd: &std::path::Path, width: u16, settings: ChatSettin
         Entry::Notice(NoticeSummary::Wakeup) => {
             vec![Line::styled(format!("{INDENT}scheduled wakeup"), dim)]
         }
+        Entry::Notice(NoticeSummary::OutputLimit) => vec![Line::from(vec![
+            Span::raw(INDENT),
+            Span::styled(
+                format!("{} ", icons().retry),
+                Style::new().fg(Color::Yellow),
+            ),
+            Span::styled("continued after the output token limit", dim),
+        ])],
         Entry::Notice(NoticeSummary::Monitor {
             id,
             description,
@@ -664,6 +672,25 @@ mod tests {
         let lines = t.visible(0, total);
         assert_eq!(text(&lines), ["  scheduled wakeup", "", "▎ continue"]);
         assert!(lines[0].style.add_modifier.contains(Modifier::DIM));
+    }
+
+    #[test]
+    fn the_note_after_a_cut_reply_is_a_notice_row() {
+        let note = "<system-reminder>\nYour last response hit the output token limit (stop reason: length). \
+                    Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.\n\
+                    </system-reminder>";
+        let mut t = transcript();
+        t.apply(&Event::Notice(note.into()));
+        let total = t.layout(60, ChatSettings::default());
+        let lines = t.visible(0, total);
+        assert_eq!(
+            text(&lines),
+            [format!(
+                "  {} continued after the output token limit",
+                nth_icons::icons().retry
+            )]
+        );
+        assert_eq!(lines[0].spans[1].style.fg, Some(Color::Yellow));
     }
 
     #[test]
