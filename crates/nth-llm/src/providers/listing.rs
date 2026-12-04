@@ -61,12 +61,13 @@ pub(crate) async fn fetch<T: DeserializeOwned>(
     Ok(response.json().await?)
 }
 
-/// Only the models whose protocol nth speaks and that can chat. Without a catalogue entry for
-/// the endpoint, everything it lists is assumed to speak chat completions,
-/// since that is what the endpoint is for, and what the catalogue knows of
-/// a model under another provider is borrowed, all but its price. An
-/// unknown model may reason, so it is offered the usual efforts; a known
-/// one those the catalogue says it takes.
+/// Only the models whose protocol nth speaks and that can chat. Without
+/// a catalogue entry for the endpoint, everything it lists is assumed to
+/// speak chat completions, since that is what the endpoint is for, and
+/// what the catalogue knows of a model under another provider is
+/// borrowed, all but its price. An unknown model may reason, so it is
+/// offered the usual efforts; a known one those the catalogue says it
+/// takes.
 pub(crate) fn select(
     endpoint: Vec<String>,
     catalog: Option<&catalog::Catalog>,
@@ -304,8 +305,18 @@ mod tests {
             "roomy": {"limit": {"context": 200_000, "input": 300_000}},
             "plain": {"limit": {"context": 200_000}},
             "input-only": {"limit": {"input": 100_000}},
+            "zero-input": {"limit": {"context": 128_000, "input": 0}},
+            "zero-both": {"limit": {"context": 0, "input": 0}},
         }));
-        let listed = ["gpt-x", "roomy", "plain", "input-only"].map(String::from);
+        let listed = [
+            "gpt-x",
+            "roomy",
+            "plain",
+            "input-only",
+            "zero-input",
+            "zero-both",
+        ]
+        .map(String::from);
         let models = select(listed.into(), Some(&catalog), Some(&catalog["acme"]));
         let window = |id: &str| models.iter().find(|m| m.id == id).and_then(|m| m.context);
 
@@ -313,6 +324,8 @@ mod tests {
         assert_eq!(window("roomy"), Some(200_000), "the window holds the reply");
         assert_eq!(window("plain"), Some(200_000));
         assert_eq!(window("input-only"), Some(100_000));
+        assert_eq!(window("zero-input"), Some(128_000), "0 is unknown");
+        assert_eq!(window("zero-both"), None);
         assert_eq!(models[0].output, Some(128_000));
 
         // Borrowed for an endpoint the catalogue has no entry for, too.

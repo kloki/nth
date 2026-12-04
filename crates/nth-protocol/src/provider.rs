@@ -297,7 +297,9 @@ pub struct ModelInfo {
     /// else the id the endpoint knows it by.
     pub id: String,
     pub name: Option<String>,
-    /// Context window in tokens.
+    /// The largest prompt the model takes, in tokens: the smaller of its
+    /// input limit and its context window, which also holds the reply.
+    /// Compaction reads it as the usable input window.
     pub context: Option<u64>,
     /// Maximum output tokens.
     pub output: Option<u64>,

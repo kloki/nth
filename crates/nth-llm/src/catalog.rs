@@ -107,9 +107,11 @@ impl Model {
     /// reply, so a model can take less than its window as input (GPT-5's
     /// 272k of 400k), and an input limit above the window cannot be used
     /// in full.
+    /// A limit of 0, as some entries give, is unknown.
     pub(crate) fn window(&self) -> Option<u64> {
         let limit = self.limit.as_ref()?;
-        match (limit.input, limit.context) {
+        let known = |limit: Option<u64>| limit.filter(|&tokens| tokens > 0);
+        match (known(limit.input), known(limit.context)) {
             (Some(input), Some(context)) => Some(input.min(context)),
             (input, context) => input.or(context),
         }

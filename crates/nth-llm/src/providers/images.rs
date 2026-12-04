@@ -47,72 +47,75 @@ pub(super) fn prepare(messages: &[Message], takes_images: Option<bool>) -> Optio
 /// `TRIGGER_BYTES` or `MAX_IMAGES`, the oldest go down to `TARGET_BYTES`
 /// and `TARGET_IMAGES`. So a new image moves it only once those since the
 /// cut pass a bound again, by many at once, and the requests between start
-/// the same, which keeps the provider's prompt cache. The latest run of
-/// tool results is what the model just asked to see, so its images go only
-/// when they alone are past either bound, the largest first, until they
-/// are within.
+/// the same, which keeps the provider's prompt cache. A run of tool results
+/// is what the model asked to see in one step, so the replay never cuts
+/// into the run of the image that passed the bound: the latest run's
+/// images then go only when they alone are past either bound, the largest
+/// first, until they are within, and the next request replays to the same
+/// cut once that run is older.
 fn bound(messages: &mut [Message]) {
-    let sizes: Vec<usize> = images(messages).map(size).collect();
+    // Each image's size, and where its run's images start.
+    let (mut sizes, mut runs) = (Vec::new(), Vec::new());
+    let mut latest = 0;
+    for message in messages.iter() {
+        match message {
+            Message::Assistant(_) => latest = sizes.len(),
+            Message::ToolResult { images, .. } => {
+                sizes.extend(images.iter().map(size));
+                runs.resize(sizes.len(), latest);
+            }
+            _ => {}
+        }
+    }
+    let within = |bytes: usize, count: usize| bytes <= TRIGGER_BYTES && count <= MAX_IMAGES;
+    let past_target = |bytes: usize, count: usize| bytes > TARGET_BYTES || count > TARGET_IMAGES;
     let (mut cut, mut bytes, mut count) = (0, 0, 0);
-    for &size in &sizes {
+    for (at, &size) in sizes.iter().enumerate() {
         bytes += size;
         count += 1;
-        if bytes <= TRIGGER_BYTES && count <= MAX_IMAGES {
+        if within(bytes, count) {
             continue;
         }
-        while bytes > TARGET_BYTES || count > TARGET_IMAGES {
+        while past_target(bytes, count) && cut < runs[at] {
             bytes -= sizes[cut];
             count -= 1;
             cut += 1;
         }
     }
-    if cut == 0 {
-        return;
-    }
-    let latest = messages
-        .iter()
-        .rposition(|m| matches!(m, Message::Assistant(_)))
-        .map_or(0, |at| at + 1);
-    let (older, latest) = messages.split_at_mut(latest);
-    let cut = cut.min(images(older).count());
-    let mut at = 0;
-    replace(older, |_| {
-        at += 1;
-        (at <= cut).then(|| IMAGE_REMOVED.to_string())
-    });
-    let (mut bytes, mut count) = (sizes[cut..].iter().sum::<usize>(), sizes.len() - cut);
-    let within = |bytes: usize, count: usize| bytes <= TRIGGER_BYTES && count <= MAX_IMAGES;
-    if within(bytes, count) {
-        return;
-    }
-    let mut largest: Vec<(usize, usize)> = images(latest).map(size).enumerate().collect();
-    // Stable, so of two the same size the older goes first.
-    largest.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
-    let mut gone = vec![false; largest.len()];
-    for (at, size) in largest {
-        if within(bytes, count) {
-            break;
+    // An older run too large alone, with no image since to move the cut
+    // past it: its oldest go, as no run after it holds images.
+    if !within(bytes, count) {
+        while past_target(bytes, count) && cut < latest {
+            bytes -= sizes[cut];
+            count -= 1;
+            cut += 1;
         }
-        gone[at] = true;
-        bytes -= size;
-        count -= 1;
+    }
+    let mut gone = vec![false; sizes.len() - latest];
+    if !within(bytes, count) {
+        let mut largest: Vec<(usize, usize)> =
+            sizes[latest..].iter().copied().enumerate().collect();
+        // Stable, so of two the same size the older goes first.
+        largest.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
+        for (at, size) in largest {
+            if within(bytes, count) {
+                break;
+            }
+            gone[at] = true;
+            bytes -= size;
+            count -= 1;
+        }
     }
     let mut at = 0;
-    replace(latest, |_| {
+    replace(messages, |_| {
         at += 1;
-        gone[at - 1].then(|| IMAGE_REMOVED.to_string())
+        let at = at - 1;
+        (at < cut || at >= latest && gone[at - latest]).then(|| IMAGE_REMOVED.to_string())
     });
 }
 
 fn size(image: &Image) -> usize {
     image.data.as_deref().map_or(0, str::len)
-}
-
-fn images(messages: &[Message]) -> impl Iterator<Item = &Image> {
-    messages.iter().flat_map(|m| match m {
-        Message::ToolResult { images, .. } => images.as_slice(),
-        _ => &[],
-    })
 }
 
 /// Goes through the images oldest first; each `text` returns is put in the
@@ -158,6 +161,13 @@ mod tests {
             images,
             is_error: false,
         }
+    }
+
+    fn images(messages: &[Message]) -> impl Iterator<Item = &Image> {
+        messages.iter().flat_map(|m| match m {
+            Message::ToolResult { images, .. } => images.as_slice(),
+            _ => &[],
+        })
     }
 
     fn kept(messages: &[Message]) -> Vec<String> {
@@ -300,6 +310,37 @@ mod tests {
         // by several, down to the target.
         let later = prepare(&steps(13), Some(true)).expect("rewritten");
         assert_eq!(kept(&later), ["8", "9", "10", "11", "12"]);
+    }
+
+    #[test]
+    fn a_cut_held_back_by_the_latest_run_stays_once_that_run_is_older() {
+        // The run that crosses 25 MiB is the last message: the two before
+        // it go, and it stays whole at 21 MiB though past the target.
+        let mut history = steps(2);
+        history.push(result(named("n", 7, 3 * MIB)));
+        let before = prepare(&history, Some(true)).expect("rewritten");
+        assert_eq!(kept(&before), ["n0", "n1", "n2", "n3", "n4", "n5", "n6"]);
+        // The model answers and reads one more: that run is older now, yet
+        // the cut stays where it was, under the 25 MiB.
+        history.extend([assistant(), result(vec![image("x", 3 * MIB)])]);
+        let after = prepare(&history, Some(true)).expect("rewritten");
+        assert_eq!(after[..before.len()], before[..]);
+        assert_eq!(kept(&after).len(), 8);
+        // Past it again, the cut moves into the older run.
+        history.extend([assistant(), result(vec![image("y", 3 * MIB)])]);
+        let later = prepare(&history, Some(true)).expect("rewritten");
+        assert_eq!(kept(&later), ["n4", "n5", "n6", "x", "y"]);
+    }
+
+    #[test]
+    fn an_older_run_too_large_alone_loses_its_oldest() {
+        let messages = [
+            result(named("big", 10, 3 * MIB)),
+            assistant(),
+            Message::User("go on".into()),
+        ];
+        let messages = prepare(&messages, Some(true)).expect("rewritten");
+        assert_eq!(kept(&messages), ["big5", "big6", "big7", "big8", "big9"]);
     }
 
     #[test]
