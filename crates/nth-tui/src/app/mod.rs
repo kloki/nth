@@ -260,7 +260,8 @@ pub struct App {
     /// Runs the commands typed after `!`.
     shell: Arc<dyn Tool>,
     channels: TurnChannels,
-    /// Questions waiting behind the ones in the input panel.
+    /// Questions waiting behind the ones in the input panel, or behind
+    /// another panel you have open.
     asks: VecDeque<Ask>,
     turn: Job<Ended>,
     /// The commands the model left running, shared with every turn's tools.
@@ -807,9 +808,11 @@ impl App {
 
     /// What follows from the step just applied and must hold before the
     /// next draw, which only draws: the tabs of subagents that answered
-    /// close once neither pane shows them.
+    /// close once neither pane shows them, and questions that waited behind
+    /// a panel take the prompt's place once it closes.
     pub(super) fn settle(&mut self) {
         self.close_answered_subagents();
+        self.show_waiting_ask();
     }
 
     /// The work of the loop's one-second tick, the curios tab keeping a

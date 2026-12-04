@@ -12,11 +12,20 @@ use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::blocking::{self, Stop};
+use crate::{
+    blocking::{self, Stop},
+    output,
+};
 
-/// Matches shown before the output is cut.
+/// Matches shown before the output is cut, however short they are; long
+/// ones stop sooner, at `output::MAX_CHARS`.
 const MAX_MATCHES: usize = 100;
+/// How much of a line a match shows: a longer one shows the part around
+/// its first match.
 const MAX_LINE_CHARS: usize = 2000;
+/// Matches counted on a line too long to show whole, for the note that
+/// its preview shows only the first.
+const MAX_LINE_MATCHES: usize = 100;
 /// Bytes looked at for a NUL to tell a binary file, as git does.
 const BINARY_SNIFF: usize = 8192;
 /// A file larger than this is skipped rather than read: it is a log or a
@@ -56,7 +65,10 @@ impl Tool for Grep {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "grep",
-            description: include_str!("description.txt").into(),
+            description: include_str!("description.txt")
+                .replace("{max_line_chars}", &MAX_LINE_CHARS.to_string())
+                .replace("{max_matches}", &MAX_MATCHES.to_string())
+                .replace("{max_chars}", &output::MAX_CHARS.to_string()),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -110,8 +122,17 @@ impl Tool for Grep {
 struct FileMatches {
     path: PathBuf,
     modified: SystemTime,
-    /// Line number and text, at most `MAX_MATCHES` of them.
-    lines: Vec<(usize, String)>,
+    /// At most `MAX_MATCHES` of them.
+    lines: Vec<Hit>,
+}
+
+/// A matching line as the model is shown it.
+struct Hit {
+    number: usize,
+    preview: String,
+    /// The matches on a line too long to show whole, when there is more
+    /// than one: its preview shows only the first.
+    matches: Option<usize>,
 }
 
 /// What a walk found, and why it ended early when it did.
@@ -204,14 +225,14 @@ fn search(
         let text = String::from_utf8_lossy(&bytes);
         let mut lines = Vec::new();
         for (i, line) in text.lines().enumerate() {
-            if regex.is_match(line) {
+            if let Some(first) = regex.find(line) {
                 if found.total == limits.matches {
                     found.stopped = Some(Limit::Matches);
                     break;
                 }
                 found.total += 1;
                 if lines.len() < MAX_MATCHES {
-                    lines.push((i + 1, cut(line)));
+                    lines.push(hit(i + 1, line, first.start(), regex));
                 }
             }
         }
@@ -237,7 +258,6 @@ fn search(
 }
 
 fn render(found: &Searched, limits: Limits) -> String {
-    let mut out = matches(&found.files, found.total);
     let mut notes = Vec::new();
     match (found.oversized, &found.named) {
         (0, _) => {}
@@ -261,6 +281,17 @@ fn render(found: &Searched, limits: Limits) -> String {
             limits.matches
         )),
     }
+    // The notes go out whatever the matches take, so they come off the
+    // budget first: a blank line, then one line each.
+    let noted = match notes.len() {
+        0 => 0,
+        _ => notes.iter().map(|n| n.chars().count() + 1).sum::<usize>() + 1,
+    };
+    let mut out = matches(
+        &found.files,
+        found.total,
+        output::MAX_CHARS.saturating_sub(noted),
+    );
     if !notes.is_empty() {
         out.push(String::new());
         out.append(&mut notes);
@@ -268,41 +299,89 @@ fn render(found: &Searched, limits: Limits) -> String {
     out.join("\n")
 }
 
-fn matches(files: &[FileMatches], total: usize) -> Vec<String> {
+/// The matches as lines of output, whole ones only, at most `MAX_MATCHES`
+/// and `budget` characters of them, the footer included.
+fn matches(files: &[FileMatches], total: usize, budget: usize) -> Vec<String> {
     if files.is_empty() {
         return vec!["No files found".into()];
     }
-    let truncated = total > MAX_MATCHES;
-    let mut out = vec![if truncated {
-        format!("Found {total} matches (showing first {MAX_MATCHES})")
-    } else {
-        format!("Found {total} matches")
-    }];
-    let mut left = MAX_MATCHES;
-    for file in files {
-        if left == 0 {
-            break;
-        }
-        if out.len() > 1 {
-            out.push(String::new());
-        }
-        out.push(format!("{}:", file.path.display()));
-        for (n, text) in file.lines.iter().take(left) {
-            out.push(format!("  Line {n}: {text}"));
-            left -= 1;
+    let header = format!("Found {total} matches");
+    let footer = |shown: usize| {
+        format!("({shown} of {total} matches shown; narrow the pattern or the path.)")
+    };
+    // Room kept for the footer at its longest, after a blank line.
+    let mut room =
+        budget.saturating_sub(header.chars().count() + footer(total).chars().count() + 3);
+    let mut out = vec![header];
+    let mut shown = 0;
+    'files: for file in files {
+        for (i, hit) in file.lines.iter().enumerate() {
+            if shown == MAX_MATCHES {
+                break 'files;
+            }
+            let mut lines = Vec::new();
+            if i == 0 {
+                if shown > 0 {
+                    lines.push(String::new());
+                }
+                lines.push(format!("{}:", file.path.display()));
+            }
+            let note = match hit.matches {
+                Some(n) if n >= MAX_LINE_MATCHES => format!(" ({n}+ matches, showing the first)"),
+                Some(n) => format!(" ({n} matches, showing the first)"),
+                None => String::new(),
+            };
+            lines.push(format!("  Line {}{note}: {}", hit.number, hit.preview));
+            let cost: usize = lines.iter().map(|l| l.chars().count() + 1).sum();
+            if cost > room {
+                break 'files;
+            }
+            room -= cost;
+            out.append(&mut lines);
+            shown += 1;
         }
     }
-    if truncated {
+    if shown < total {
         out.push(String::new());
-        out.push("(Results truncated. Consider using a more specific path or pattern.)".into());
+        out.push(footer(shown));
     }
     out
 }
 
-fn cut(line: &str) -> String {
-    match line.char_indices().nth(MAX_LINE_CHARS) {
-        Some((at, _)) => format!("{}...", &line[..at]),
-        None => line.to_string(),
+/// The line `number`, whose first match starts at byte `at`, as it is
+/// shown: whole, or a window of `MAX_LINE_CHARS` around the match, with
+/// `…` where it was cut, and how many matches it has when the window may
+/// hide some.
+fn hit(number: usize, line: &str, at: usize, regex: &Regex) -> Hit {
+    let count = line.chars().count();
+    if count <= MAX_LINE_CHARS {
+        return Hit {
+            number,
+            preview: line.to_string(),
+            matches: None,
+        };
+    }
+    let at = line[..at].chars().count();
+    let start = at
+        .saturating_sub(MAX_LINE_CHARS / 2)
+        .min(count - MAX_LINE_CHARS);
+    let end = start + MAX_LINE_CHARS;
+    let byte = |chars: usize| {
+        line.char_indices()
+            .nth(chars)
+            .map_or(line.len(), |(i, _)| i)
+    };
+    let preview = format!(
+        "{}{}{}",
+        if start > 0 { "…" } else { "" },
+        &line[byte(start)..byte(end)],
+        if end < count { "…" } else { "" }
+    );
+    let matches = regex.find_iter(line).take(MAX_LINE_MATCHES).count();
+    Hit {
+        number,
+        preview,
+        matches: (matches > 1).then_some(matches),
     }
 }
 
@@ -424,13 +503,11 @@ mod tests {
         let out = grep(dir.path(), json!({ "pattern": "hit" }))
             .await
             .expect("grep");
-        assert!(
-            out.starts_with("Found 160 matches (showing first 100)"),
-            "{out}"
-        );
+        assert!(out.starts_with("Found 160 matches\n"), "{out}");
         assert_eq!(out.matches("  Line ").count(), MAX_MATCHES);
         assert!(
-            out.ends_with("(Results truncated. Consider using a more specific path or pattern.)")
+            out.ends_with("\n\n(100 of 160 matches shown; narrow the pattern or the path.)"),
+            "{out}"
         );
     }
 
@@ -442,10 +519,92 @@ mod tests {
             .await
             .expect("grep");
         let line = out.lines().last().expect("a line");
-        assert!(line.ends_with("..."), "{line}");
+        assert!(line.ends_with("é…"), "{line}");
         assert_eq!(
             line.trim_start_matches("  Line 1: ").chars().count(),
-            MAX_LINE_CHARS + 3
+            MAX_LINE_CHARS + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn many_long_matches_stay_under_the_output_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let line = format!("needle{}\n", "x".repeat(3_000));
+        write(dir.path(), "a.txt", line.repeat(50));
+        let out = grep(dir.path(), json!({ "pattern": "needle" }))
+            .await
+            .expect("grep");
+        assert!(
+            out.chars().count() <= crate::output::MAX_CHARS,
+            "{} chars",
+            out.chars().count()
+        );
+        let shown = out.matches("  Line ").count();
+        assert!(shown > 0 && shown < 50, "{shown} shown");
+        assert!(out.starts_with("Found 50 matches\n"), "{}", &out[..40]);
+        assert!(
+            out.ends_with(&format!(
+                "\n\n({shown} of 50 matches shown; narrow the pattern or the path.)"
+            )),
+            "{}",
+            &out[out.len() - 100..]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_line_previews_around_its_match() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let line = format!("{}needle{}", "x".repeat(4_000), "y".repeat(4_000));
+        write(dir.path(), "a.txt", format!("{line}\n"));
+        let out = grep(dir.path(), json!({ "pattern": "needle" }))
+            .await
+            .expect("grep");
+        let preview = out
+            .lines()
+            .last()
+            .expect("a line")
+            .strip_prefix("  Line 1: ")
+            .expect("one match");
+        assert!(preview.contains("needle"), "{preview}");
+        assert!(preview.starts_with("…x"), "{}", &preview[..20]);
+        assert!(
+            preview.ends_with("y…"),
+            "{}",
+            &preview[preview.len() - 20..]
+        );
+        assert_eq!(preview.chars().count(), MAX_LINE_CHARS + 2);
+    }
+
+    #[tokio::test]
+    async fn a_long_line_says_it_has_more_matches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let line = format!(
+            "needle{}needle{}needle",
+            "x".repeat(3_000),
+            "y".repeat(3_000)
+        );
+        write(dir.path(), "a.txt", format!("{line}\n"));
+        let out = grep(dir.path(), json!({ "pattern": "needle" }))
+            .await
+            .expect("grep");
+        assert!(
+            out.contains("\n  Line 1 (3 matches, showing the first): needlexxx"),
+            "{}",
+            &out[..out.len().min(300)]
+        );
+    }
+
+    #[test]
+    fn the_description_names_the_limits() {
+        let description = Grep.spec().description;
+        assert!(!description.contains("{max_"), "{description}");
+        assert!(
+            description.contains("longer than 2000 characters"),
+            "{description}"
+        );
+        assert!(
+            description.contains("about 30000 characters"),
+            "{description}"
         );
     }
 

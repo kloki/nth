@@ -176,13 +176,12 @@ preserve = 0   # recent tokens kept as text; 0 sizes it to the window
 ```toml
 [tools.read]
 default_limit = 2000      # lines when the model gives no limit
-max_line_chars = 2000     # longer lines are cut
 max_bytes = 51200         # output stops before this
 
 [tools.bash]
 default_timeout_ms = 120000
 max_timeout_ms = 600000
-max_output_chars = 30000  # longer output keeps only its tail
+max_output_chars = 30000  # longer output keeps its start and end
 rtk = true                # pass commands through `rtk rewrite` when on PATH
 
 [tools.websearch]
@@ -375,11 +374,10 @@ Every key with its default, in the order of `nth init`'s template
 
 **`[tools.read]`**
 
-| Key              | Default | Meaning                                       |
-| ---------------- | ------- | --------------------------------------------- |
-| `default_limit`  | `2000`  | Lines returned when the model gives no limit. |
-| `max_line_chars` | `2000`  | Longer lines are cut to this many characters. |
-| `max_bytes`      | `51200` | Output stops before this many bytes.          |
+| Key             | Default | Meaning                                                |
+| --------------- | ------- | ------------------------------------------------------ |
+| `default_limit` | `2000`  | Lines returned when the model gives no limit.          |
+| `max_bytes`     | `51200` | Output stops before this many bytes; lines stay whole. |
 
 **`[tools.bash]`**
 
@@ -387,7 +385,7 @@ Every key with its default, in the order of `nth init`'s template
 | -------------------- | -------- | -------------------------------------------------------- |
 | `default_timeout_ms` | `120000` | Timeout when the model gives none.                       |
 | `max_timeout_ms`     | `600000` | Cap on the timeout the model may ask for.                |
-| `max_output_chars`   | `30000`  | Longer output keeps only its last this many characters.  |
+| `max_output_chars`   | `30000`  | Longer output keeps its start and end, this many in all. |
 | `rtk`                | `true`   | Pass commands through `rtk rewrite` when rtk is on PATH. |
 
 **`[tools.websearch]`**

@@ -12,7 +12,7 @@ use nth_directories::{Directories, NTH};
 
 use crate::{
     output,
-    process::{self, Outcome, Tail},
+    process::{self, Ends, Outcome},
 };
 
 /// Where the script lives in the main checkout `root`.
@@ -53,8 +53,8 @@ async fn run_for(root: &Path, worktree: &Path, session: &str, timeout: Duration)
     let Some(mut stdout) = child.stdout.take() else {
         return Some(format!("Could not run {name}: its stdout is not piped"));
     };
-    let mut ring = Tail::new(output::MAX_CHARS);
-    let outcome = process::run_to_exit(&mut child, &mut stdout, Some(timeout), &mut ring).await;
+    let mut kept = Ends::new(output::MAX_CHARS);
+    let outcome = process::run_to_exit(&mut child, &mut stdout, Some(timeout), &mut kept).await;
     let outcome = match outcome {
         Outcome::Exited(status) => match status.code() {
             Some(code) => format!("exit {code}"),
@@ -63,7 +63,7 @@ async fn run_for(root: &Path, worktree: &Path, session: &str, timeout: Duration)
         Outcome::TimedOut => format!("timed out after {timeout:?} and was killed"),
         Outcome::Failed(e) => format!("failed: {e}"),
     };
-    let out = ring.text();
+    let out = kept.text();
     Some(format!("Ran {name} ({outcome}):\n{}", out.trim_end()))
 }
 

@@ -690,6 +690,23 @@ mod tests {
     }
 
     #[test]
+    fn a_description_opening_with_a_tag_loads() {
+        let tree = Tree::new();
+        tree.agent(
+            "repo/.claude/agents/beta.md",
+            "description: [Beta] Does X",
+            "",
+        );
+        let mut warnings = Vec::new();
+
+        let agents = discover(&tree.path("repo"), &tree.paths(), &mut warnings);
+
+        let beta = agents.get("beta").expect("loads");
+        assert_eq!(beta.description.as_deref(), Some("[Beta] Does X"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
     fn finds_agents_in_every_standard_place() {
         let tree = Tree::new();
         tree.agent("home/.claude/agents/a.md", "description: claude", "")

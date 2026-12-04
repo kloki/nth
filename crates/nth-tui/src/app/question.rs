@@ -65,16 +65,31 @@ impl App {
         }
     }
 
-    /// Shows a tool's questions, or queues them behind the ones showing:
-    /// calls run in parallel, so several can ask at once.
+    /// Shows a tool's questions in the prompt's place, or queues them:
+    /// behind the ones showing, since calls run in parallel and several can
+    /// ask at once, and behind any other panel you have open, whose next
+    /// keys are meant for it, not for answering.
     pub(super) fn on_ask(&mut self, ask: Ask) {
-        if matches!(self.input, Input::Question(_)) {
-            self.asks.push_back(ask);
+        self.asks.push_back(ask);
+        self.show_waiting_ask();
+    }
+
+    /// Shows the first questions waiting once the prompt is back, as after
+    /// a reply or when the panel they waited behind closes.
+    pub(super) fn show_waiting_ask(&mut self) {
+        if !matches!(self.input, Input::Prompt) {
             return;
         }
-        // The prompt keeps its text underneath, as with any panel.
-        self.completion = None;
-        self.input = Input::Question(QuestionPanel::new(ask));
+        if let Some(ask) = self.asks.pop_front() {
+            // The prompt keeps its text underneath, as with any panel.
+            self.completion = None;
+            self.input = Input::Question(QuestionPanel::new(ask));
+        }
+    }
+
+    /// Whether questions show or wait behind another panel.
+    pub(super) fn asking(&self) -> bool {
+        matches!(self.input, Input::Question(_)) || !self.asks.is_empty()
     }
 
     /// Answers the questions showing, then shows the next ones waiting.
@@ -82,9 +97,7 @@ impl App {
         if let Input::Question(panel) = std::mem::replace(&mut self.input, Input::Prompt) {
             panel.reply(reply);
         }
-        if let Some(ask) = self.asks.pop_front() {
-            self.on_ask(ask);
-        }
+        self.show_waiting_ask();
     }
 
     /// Closes the question panel when its turn ends: the tools that asked
@@ -189,5 +202,47 @@ mod tests {
 
         app.drop_asks();
         assert!(matches!(app.input, Input::Prompt), "gone with the turn");
+    }
+
+    #[test]
+    fn a_question_waits_until_the_open_panel_closes() {
+        let mut app = test_app();
+        app.open_settings();
+        let (ask, mut replied) = ask(vec![question("auth", false, &["oauth", "key"])]);
+        app.on_ask(ask);
+        app.settle();
+
+        let open = rows(&mut app);
+        assert_eq!(
+            open[10].trim_end(),
+            " ▎ settings",
+            "the settings panel stays"
+        );
+        assert_eq!(
+            tab_colour(&mut app, "› Chat"),
+            Color::Magenta,
+            "the chat tab still says a question waits"
+        );
+        app.apply(Action::SelectNext);
+        app.apply(Action::Submit);
+        assert!(
+            matches!(app.input, Input::Settings(_)),
+            "keys go to settings"
+        );
+        assert!(replied.try_recv().is_err(), "nothing answered the question");
+
+        app.apply(Action::Interrupt);
+        app.settle();
+
+        let asking = rows(&mut app);
+        assert_eq!(asking[9].trim_end(), " ▎ Which auth?", "the question shows");
+        app.apply(Action::Submit);
+        assert_eq!(
+            replied.try_recv(),
+            Ok(Reply::Answered(vec![Answer {
+                picked: vec!["oauth".into()],
+                typed: None,
+            }]))
+        );
     }
 }
