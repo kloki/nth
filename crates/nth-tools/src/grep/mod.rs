@@ -65,7 +65,10 @@ impl Tool for Grep {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "grep",
-            description: include_str!("description.txt").into(),
+            description: include_str!("description.txt")
+                .replace("{max_line_chars}", &MAX_LINE_CHARS.to_string())
+                .replace("{max_matches}", &MAX_MATCHES.to_string())
+                .replace("{max_chars}", &output::MAX_CHARS.to_string()),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -588,6 +591,20 @@ mod tests {
             out.contains("\n  Line 1 (3 matches, showing the first): needlexxx"),
             "{}",
             &out[..out.len().min(300)]
+        );
+    }
+
+    #[test]
+    fn the_description_names_the_limits() {
+        let description = Grep.spec().description;
+        assert!(!description.contains("{max_"), "{description}");
+        assert!(
+            description.contains("longer than 2000 characters"),
+            "{description}"
+        );
+        assert!(
+            description.contains("about 30000 characters"),
+            "{description}"
         );
     }
 

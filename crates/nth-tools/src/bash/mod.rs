@@ -131,7 +131,7 @@ struct Args {
 fn reject_workdir(args: &serde_json::Value) -> Result<(), String> {
     for key in ["cwd", "workdir"] {
         if let Some(dir) = args.get(key) {
-            let dir = dir.as_str().unwrap_or("<dir>");
+            let dir = dir.as_str().map_or("<dir>".into(), shell_quote);
             let command = args
                 .get("command")
                 .and_then(serde_json::Value::as_str)
@@ -142,6 +142,20 @@ fn reject_workdir(args: &serde_json::Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `text` as one shell word: as it is when it needs no quoting, else in
+/// single quotes.
+fn shell_quote(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./~+:@%,=".contains(c));
+    if plain {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 impl Tool for Bash {
@@ -527,6 +541,9 @@ mod tests {
             let err = out.expect_err("refused");
             assert!(err.contains("cd /tmp && ls"), "{err}");
         }
+        let out = bash(json!({ "command": "ls", "cwd": "/tmp/a b's", "description": "t" })).await;
+        let err = out.expect_err("refused");
+        assert!(err.contains(r"`cd '/tmp/a b'\''s' && ls`"), "{err}");
         let out = bash(json!({ "command": "true", "env": {} })).await;
         assert!(out.is_err_and(|e| e.contains("env")));
         // `description` is in the schema, so it is taken.

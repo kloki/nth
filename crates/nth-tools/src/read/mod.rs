@@ -557,6 +557,12 @@ fn read_text(
         out.push('\n');
         last = seen;
         if cut {
+            // It fits only because the read stopped inside it.
+            out.push_str(&format!(
+                "(Line {seen} runs past the {} MiB the read tool reads: only its first {} are shown.)\n",
+                MAX_TEXT_BYTES / (1024 * 1024),
+                size(lines.len as u64)
+            ));
             break;
         }
     }
@@ -1026,6 +1032,27 @@ mod tests {
             ),
             "{}",
             &out[out.len().saturating_sub(300)..]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_the_cap_cuts_says_so_even_when_it_fits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.txt");
+        let file = std::fs::File::create(&path).expect("creates");
+        // Text in the head, so it reads as text; the second line starts
+        // nine bytes before the cap and runs past it. Sparse: NULs between.
+        std::io::Write::write_all(&mut &file, "a".repeat(HEAD as usize).as_bytes())
+            .expect("writes");
+        std::os::unix::fs::FileExt::write_all_at(&file, b"\ntwo", MAX_TEXT_BYTES - 10)
+            .expect("writes");
+        file.set_len(MAX_TEXT_BYTES + 1024).expect("grows");
+
+        let out = read(dir.path(), json!({ "filePath": "a.txt", "offset": 2 })).await;
+
+        assert_eq!(
+            out,
+            Ok("2: two\0\0\0\0\0\0\n(Line 2 runs past the 64 MiB the read tool reads: only its first 9 bytes are shown.)\n\n(Showing lines 2-2. The read tool stops 64 MiB into a file; use bash (tail, sed) for what follows.)".to_string())
         );
     }
 
