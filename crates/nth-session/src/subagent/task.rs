@@ -124,7 +124,7 @@ impl Tool for Task {
                     "prompt": { "type": "string", "description": "The task for the agent to perform" },
                     "subagent_type": { "type": "string", "description": "The type of specialized agent to use for this task" },
                     "name": { "type": "string", "description": "Instance name; required on fresh spawn, optional on continuation." },
-                    "task_id": { "type": "integer", "description": "This should only be set if you mean to resume a previous task (you can pass a prior task_id and the task will continue the same subagent session as before instead of creating a fresh one)" }
+                    "task_id": { "type": "integer", "description": "Send a follow-up to an existing subagent, running or done (a running one takes it after its current prompt); omit to start a new one." }
                 },
                 "required": ["description", "prompt", "subagent_type"]
             }),
@@ -200,15 +200,19 @@ impl Tool for Task {
                     timeout: limits.timeout,
                     stall: limits.stall,
                 };
+                // Read before the prompt goes, which the actor may start at
+                // once: a follow-up to a running subagent waits its turn.
+                let busy = !started && subagents.is_running(id);
                 if !subagents.prompt(id, job) {
                     return Err(format!("subagent {id} has ended; leave task_id out to start a new one"));
                 }
-                let verb = match started {
-                    true => format!("Started subagent {id} ({name}, @{}, \"{}\")", agent.name, args.description),
-                    false => format!("Sent the prompt to subagent {id} ({name}, @{})", agent.name),
+                let verb = match (started, busy) {
+                    (true, _) => format!("Started subagent {id} ({name}, @{}, \"{}\")", agent.name, args.description),
+                    (false, true) => format!("Queued the prompt for subagent {id} ({name}, @{}); it runs once its current prompt is done", agent.name),
+                    (false, false) => format!("Sent the prompt to subagent {id} ({name}, @{})", agent.name),
                 };
                 return Ok(format!(
-                    "{verb}. Its answer reaches you as a notice when it is done; carry on with other work or answer meanwhile. Continue it later with task_id {id}."
+                    "{verb}. Its answer reaches you as a notice when it is done; carry on with other work or answer meanwhile. Send it follow-ups with task_id {id}."
                 ));
             }
             let (reply, waiting) = oneshot::channel();
@@ -253,8 +257,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        agent_loop::tests::Scripted,
-        subagent::{SubagentEvent, tests::says},
+        agent_loop::tests::{Reply, Scripted},
+        subagent::{State, SubagentEvent, tests::says},
     };
 
     /// Ten steps and no clock, as the tests here need.
@@ -540,7 +544,7 @@ mod tests {
         assert_eq!(
             result,
             "Started subagent 1 (scout, @explore, \"find tabs\"). Its answer reaches you as a notice when it is done; \
-             carry on with other work or answer meanwhile. Continue it later with task_id 1."
+             carry on with other work or answer meanwhile. Send it follow-ups with task_id 1."
         );
         while let Some(event) = rx.recv().await {
             if matches!(event, SubagentEvent::TurnEnded { .. }) {
@@ -553,6 +557,56 @@ mod tests {
                 .take_notices()
                 .unwrap()
                 .contains("<task_result>\nfound\n</task_result>")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_to_a_running_subagent_says_it_waits_its_turn() {
+        let (tx, _rx) = mpsc::channel(64);
+        let subagents = Subagents::new(tx);
+        let task = Task::new(
+            Arc::new(Scripted::script(vec![
+                Reply::Hangs(Vec::new()),
+                Reply::Events(says("two")),
+            ])),
+            named(&["read"]),
+            subagents.clone(),
+            Inbox::new(),
+            LIMITS,
+        );
+        let start = json!({ "description": "d", "prompt": "one", "subagent_type": "explore", "name": "scout" });
+        let again = json!({ "description": "d", "prompt": "two", "subagent_type": "explore", "task_id": 1 });
+
+        task.call(start, &ctx()).await.unwrap();
+        let mut status = subagents.status(1).expect("spawned");
+        status
+            .wait_for(|s| s.state == Some(State::Running))
+            .await
+            .expect("runs");
+        let result = task.call(again, &ctx()).await.unwrap();
+
+        assert_eq!(
+            result,
+            "Queued the prompt for subagent 1 (scout, @explore); it runs once its current prompt is done. \
+             Its answer reaches you as a notice when it is done; carry on with other work or answer meanwhile. \
+             Send it follow-ups with task_id 1."
+        );
+    }
+
+    #[test]
+    fn the_spec_offers_follow_ups_and_discourages_only_proactive_checks() {
+        let spec = task(Vec::new(), Subagents::default(), Inbox::default()).spec();
+
+        assert!(
+            spec.description
+                .contains("proactively check on its progress")
+        );
+        assert!(!spec.description.contains("final and only message"));
+        assert!(
+            !spec
+                .parameters
+                .to_string()
+                .contains("resume a previous task")
         );
     }
 

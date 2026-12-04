@@ -264,7 +264,8 @@ impl Turn<'_> {
                 Err(Stop::Failed(error)) => {
                     // The provider refused the conversation as too long:
                     // summarize it and send the step again from the
-                    // checkpoint, which carries the latest exchange.
+                    // checkpoint: the summary, and the newest messages that
+                    // fit as text.
                     if error.downcast_ref::<ContextOverflow>().is_some() {
                         if replayed || !self.compact().await? {
                             return Err(Error::TooBigToCompact);

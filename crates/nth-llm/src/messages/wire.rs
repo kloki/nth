@@ -3,6 +3,8 @@
 use nth_protocol::{Effort, Image, Message, ToolCall, ToolSpec};
 use serde_json::{Value, json};
 
+use crate::wire::safe_name;
+
 /// The smallest thinking budget the API takes.
 const MIN_THINKING: u64 = 1_024;
 
@@ -114,7 +116,7 @@ fn turns(messages: &[Message]) -> Vec<Value> {
                 images,
                 ..
             } => {
-                let mut block = json!({ "type": "tool_result", "tool_use_id": tool_id(call_id) });
+                let mut block = json!({ "type": "tool_result", "tool_use_id": safe_name(call_id) });
                 if !images.is_empty() {
                     let blocks: Vec<_> = text_block(content)
                         .into_iter()
@@ -177,18 +179,7 @@ fn tool_use(call: &ToolCall) -> Value {
         .ok()
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    json!({ "type": "tool_use", "id": tool_id(&call.id), "name": call.name, "input": input })
-}
-
-/// A call id the API accepts. Calls made by another protocol's models carry
-/// characters it refuses, such as Kimi's `functions.read:0`.
-fn tool_id(id: &str) -> String {
-    id.chars()
-        .map(|c| match c {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
-            _ => '_',
-        })
-        .collect()
+    json!({ "type": "tool_use", "id": safe_name(&call.id), "name": safe_name(&call.name), "input": input })
 }
 
 /// How many tokens the model may think for at `effort`: within the model's
@@ -404,5 +395,25 @@ mod tests {
                 },
             ])
         );
+    }
+
+    /// A model may call a name no tool declares, such as `a.b.c`; replayed
+    /// as it was, it gets the request refused.
+    #[test]
+    fn an_undeclared_tool_name_goes_back_in_a_form_the_api_takes() {
+        let names = |name: &str| {
+            let reply = Message::Assistant(AssistantMessage {
+                tool_calls: vec![ToolCall {
+                    name: name.into(),
+                    ..call("toolu_1", "{}")
+                }],
+                ..AssistantMessage::default()
+            });
+            turns(&[reply])[0]["content"][0]["name"].clone()
+        };
+        assert_eq!(names("a.b.c"), "a_b_c");
+        assert_eq!(names("mcp:read file"), "mcp_read_file");
+        assert_eq!(names(""), "_");
+        assert_eq!(names("read-file_2"), "read-file_2");
     }
 }

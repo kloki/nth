@@ -6,15 +6,17 @@
 //! reports inside the stream, after the 200 status, into
 //! [`Error::Provider`].
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 use futures::{Stream, StreamExt, stream::BoxStream};
-use nth_protocol::{BoxError, ContextOverflow, Request, Retry, StreamEvent};
+use nth_protocol::{BoxError, ContextOverflow, Request, Retry, StreamEvent, ToolCall};
 
 use crate::{
     http::{
-        self, ERROR_BODY_TIMEOUT, RESPONSE_TIMEOUT, STREAM_IDLE_TIMEOUT, retry_after, retryable,
-        transient,
+        self, Denial, ERROR_BODY_TIMEOUT, STREAM_IDLE_TIMEOUT, retry_after, retryable, transient,
     },
     sse,
 };
@@ -23,12 +25,16 @@ use crate::{
 pub(crate) enum Error {
     #[error("request failed: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("{status}: {message}")]
+    #[error("{}", refused(*.status, .message.as_deref(), .target))]
     Status {
         status: reqwest::StatusCode,
         /// What the refusal says: the error body's message where the
-        /// protocol knows its shape, else the whole body.
-        message: String,
+        /// protocol knows its shape, else the whole body; `None` when the
+        /// body says nothing, being empty or a gateway's HTML page.
+        message: Option<String>,
+        /// The request refused, as `METHOD url`, which names the failure
+        /// when its body does not.
+        target: String,
         /// The server's `Retry-After`, when it sent one.
         retry_after: Option<Duration>,
         /// The body said retrying cannot help, whatever the status.
@@ -49,9 +55,20 @@ pub(crate) enum Error {
         message: String,
         /// A rate limit or a server failure.
         retryable: bool,
-        /// A refusal as too long, which is compacted for like one refused
-        /// upfront. Only chat completions' gateways say so in-stream.
+        /// A refusal as too long, or a reply stopped because it filled the
+        /// window, which is compacted for like a request refused upfront.
         overflow: bool,
+    },
+    /// A refusal no wait fixes and you must act on, refused upfront or in
+    /// the stream: a content policy, or an account out of credit. Never
+    /// retried, though its status (a 429, a 500) would otherwise be.
+    #[error("{}", .denial.describe(.message.as_deref()))]
+    Denied {
+        denial: Denial,
+        /// What the refusal says, when worth showing: not a content
+        /// policy's refusal worded as a server error, which only
+        /// contradicts the code.
+        message: Option<String>,
     },
     /// Signing the request failed before it was sent: a ChatGPT login
     /// whose token could not be refreshed. Kept whole, so it reads as the
@@ -62,8 +79,19 @@ pub(crate) enum Error {
     Incomplete,
     #[error("stream stalled: nothing arrived for {}s", STREAM_IDLE_TIMEOUT.as_secs())]
     Stalled,
-    #[error("no response within {}s", RESPONSE_TIMEOUT.as_secs())]
-    Unanswered,
+    /// No headers within the wait the model's family gets
+    /// ([`http::response_timeout`]).
+    #[error("no response within {}s", .0.as_secs())]
+    Unanswered(Duration),
+}
+
+/// How a refused request reads: its status and what the body says, or,
+/// when the body says nothing, the request it refused.
+fn refused(status: reqwest::StatusCode, message: Option<&str>, target: &str) -> String {
+    match message {
+        Some(message) => format!("{status}: {message}"),
+        None => format!("{status} ({target})"),
+    }
 }
 
 /// How a protocol reads a refused request's body, where it knows the
@@ -111,15 +139,17 @@ impl Client {
 }
 
 /// Sends `builder`, signed and with its body set, as `request`'s session,
-/// and streams the reply once the server accepted it; a refusal's body is
-/// read as `refusal` says.
+/// and streams the reply once the server accepted it, waiting up to `wait`
+/// for its headers ([`http::response_timeout`]); a refusal's body is read
+/// as `refusal` says.
 pub(crate) async fn send<P: Protocol>(
     builder: reqwest::RequestBuilder,
     request: &Request<'_>,
     refusal: Refusal,
+    wait: Duration,
 ) -> Result<BoxStream<'static, Result<StreamEvent, BoxError>>, BoxError> {
-    let response = send_within(builder, request).await?;
-    let response = success(response, refusal).await?;
+    let (response, target) = send_within(builder, request, wait).await?;
+    let response = success(response, refusal, &target).await?;
     let bytes = response
         .bytes_stream()
         .map(|chunk| chunk.map_err(Error::from))
@@ -128,25 +158,42 @@ pub(crate) async fn send<P: Protocol>(
 }
 
 /// Sends `builder` as `request`'s session, failing as `Unanswered` when
-/// the response's headers take longer than [`RESPONSE_TIMEOUT`]. Only the
-/// headers: the body streams under the idle deadline instead.
+/// the response's headers take longer than `wait`. Only the headers: the
+/// body streams under the idle deadline instead. Hands back the request's
+/// [`target`] with the response, for a refusal whose body says nothing.
 async fn send_within(
     builder: reqwest::RequestBuilder,
     request: &Request<'_>,
-) -> Result<reqwest::Response, Error> {
-    let sent = http::session(builder, request).send();
-    match tokio::time::timeout(RESPONSE_TIMEOUT, sent).await {
-        Ok(response) => response.map_err(Error::from),
-        Err(_elapsed) => Err(Error::Unanswered),
+    wait: Duration,
+) -> Result<(reqwest::Response, String), Error> {
+    let (client, built) = http::session(builder, request).build_split();
+    let built = built?;
+    let target = target(built.method(), built.url());
+    match tokio::time::timeout(wait, client.execute(built)).await {
+        Ok(response) => Ok((response?, target)),
+        Err(_elapsed) => Err(Error::Unanswered(wait)),
     }
 }
 
-/// Turns a non-2xx response into the stream's error: the shared
-/// [`ContextOverflow`] marker when the body is a refusal as too long, so
-/// the loop compacts and replays, else the status error it always was.
+/// A request as a refusal names it: its method and URL, without the
+/// query, the fragment or a login, since some providers take the key
+/// there.
+fn target(method: &reqwest::Method, url: &reqwest::Url) -> String {
+    let mut url = url.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    // Fails only for a URL that cannot hold a login, which has none.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    format!("{method} {url}")
+}
+
+/// Turns a non-2xx response to the request `target` names into the
+/// stream's error, as [`status_error`] reads it.
 async fn success(
     response: reqwest::Response,
     refusal: Refusal,
+    target: &str,
 ) -> Result<reqwest::Response, BoxError> {
     let status = response.status();
     if status.is_success() {
@@ -158,28 +205,69 @@ async fn success(
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
-    Err(status_error(status, body, retry_after, refusal))
+    Err(status_error(status, body, retry_after, refusal, target))
 }
 
 /// A failed response as its stream's error; apart from `success` so the
-/// classification is testable without an HTTP response in hand.
+/// classification is testable without an HTTP response in hand. A refusal
+/// as too long is the shared [`ContextOverflow`] marker, so the loop
+/// compacts and replays; one the protocol knows as final, or no wait fixes
+/// ([`Denial`]), is never retried; the rest is the status error, retried
+/// by its status.
 pub(crate) fn status_error(
     status: reqwest::StatusCode,
     body: String,
     retry_after: Option<Duration>,
     refusal: Refusal,
+    target: &str,
 ) -> BoxError {
     if http::context_overflow(status, &body) {
         return Box::new(ContextOverflow);
     }
     let final_refusal = (refusal.is_final)(&body);
-    let message = (refusal.message)(&body).unwrap_or(body);
-    Box::new(Error::Status {
+    // Read before the body moves into the message; a final refusal keeps
+    // the protocol's own wording rather than a denial's.
+    let denial = if final_refusal {
+        None
+    } else {
+        Denial::of_body(status, &body)
+    };
+    let message = (refusal.message)(&body).or_else(|| (!says_nothing(&body)).then_some(body));
+    let error = Error::Status {
         status,
         message,
+        target: target.to_string(),
         retry_after,
         final_refusal,
+    };
+    Box::new(match denial {
+        Some(denial) => Error::Denied {
+            message: says_why(&denial, Some(status)).then(|| error.to_string()),
+            denial,
+        },
+        None => error,
     })
+}
+
+/// Whether a denial's own message is worth showing beside it: not for a
+/// content policy refused with a 5xx, as NewAPI proxies do, whose message
+/// is a generic server error ("please try again later") that the code
+/// contradicts.
+pub(crate) fn says_why(denial: &Denial, status: Option<reqwest::StatusCode>) -> bool {
+    !matches!(denial, Denial::ContentPolicy { .. })
+        || !status.is_some_and(|status| status.is_server_error())
+}
+
+/// Whether a refusal's body says nothing worth showing: empty, or a
+/// gateway's or proxy's HTML error page, which is markup, not an
+/// explanation.
+fn says_nothing(body: &str) -> bool {
+    let body = body.trim();
+    let starts = |prefix: &str| {
+        body.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    body.is_empty() || starts("<!doctype") || starts("<html")
 }
 
 /// A stream's error as the session sees it: an in-stream refusal as too
@@ -220,7 +308,7 @@ fn retry(error: &Error) -> Option<Retry> {
         Error::Http(e) if retryable(e) => Some(Retry { after: None }),
         // The server never answered, or the stream ended or went quiet
         // before the reply did.
-        Error::Unanswered | Error::Incomplete | Error::Stalled => Some(Retry { after: None }),
+        Error::Unanswered(_) | Error::Incomplete | Error::Stalled => Some(Retry { after: None }),
         _ => None,
     }
 }
@@ -265,6 +353,22 @@ pub(crate) fn cut(after_text: bool, calls_dropped: bool, out: &mut Out) {
     } else {
         CUT_NOTE
     };
+    push_note(note, after_text, out);
+}
+
+/// Ends a reply the provider's content filter stopped, as [`cut`] ends one
+/// cut at the limit: its text is kept, its tool calls may be partial and
+/// are dropped, and the note says why, so the turn never ends in silence.
+pub(crate) fn filtered(after_text: bool, calls_dropped: bool, out: &mut Out) {
+    let note = if calls_dropped {
+        FILTER_NOTE_WITH_CALLS
+    } else {
+        FILTER_NOTE
+    };
+    push_note(note, after_text, out);
+}
+
+fn push_note(note: &str, after_text: bool, out: &mut Out) {
     let note = if after_text {
         format!("\n\n{note}")
     } else {
@@ -273,9 +377,39 @@ pub(crate) fn cut(after_text: bool, calls_dropped: bool, out: &mut Out) {
     out.push_back(Ok(StreamEvent::TextDelta(note)));
 }
 
+/// A reply the provider stopped, as `reason` says, because the input and
+/// the reply filled the context window: an overflow, which the session
+/// compacts for and replays, like a request refused as too long.
+pub(crate) fn window_filled(reason: &str) -> Error {
+    Error::Provider {
+        message: format!("provider error {reason}: the context window is full"),
+        retryable: false,
+        overflow: true,
+    }
+}
+
 pub(crate) const CUT_NOTE: &str = "[reply cut at the output token limit]";
 pub(crate) const CUT_NOTE_WITH_CALLS: &str =
     "[reply cut at the output token limit; its tool calls were dropped]";
+pub(crate) const FILTER_NOTE: &str = "[reply stopped by the provider's content filter]";
+pub(crate) const FILTER_NOTE_WITH_CALLS: &str =
+    "[reply stopped by the provider's content filter; its tool calls were dropped]";
+
+/// `calls`, by their place in the reply, each with an id. Some servers
+/// send none, or a gateway a `null` one. The result has to name its call,
+/// a server that checks ids refuses an empty one, and Anthropic refuses one
+/// the history already holds should the session switch to Claude, so the
+/// reply gets a random part shared by its calls and each call its place in
+/// the reply: `call_<random>_<index>`.
+pub(crate) fn with_ids(mut calls: BTreeMap<usize, ToolCall>) -> BTreeMap<usize, ToolCall> {
+    if calls.values().any(|call| call.id.is_empty()) {
+        let reply = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        for (index, call) in calls.iter_mut().filter(|(_, call)| call.id.is_empty()) {
+            call.id = format!("call_{reply}_{index}");
+        }
+    }
+    calls
+}
 
 /// Whether the protocol's closing event arrived and it emitted the end.
 pub(crate) enum Flow {
@@ -384,7 +518,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{retry, serve_silent, serve_status, serve_unfinished};
+    use crate::{
+        http::RESPONSE_TIMEOUT,
+        testing::{retry, serve_silent, serve_status, serve_unfinished},
+    };
 
     #[tokio::test]
     async fn an_unresolved_host_is_unreachable_also_while_signing_in() {
@@ -430,7 +567,7 @@ mod tests {
             messages: &[],
             tools: &[],
         };
-        send::<Null>(client.post(), &request, Refusal::PLAIN)
+        send::<Null>(client.post(), &request, Refusal::PLAIN, RESPONSE_TIMEOUT)
             .await
             .err()
             .expect("failed")
@@ -456,7 +593,7 @@ mod tests {
         .expect("answered within the deadline");
 
         assert!(
-            matches!(error.downcast_ref::<Error>(), Some(Error::Unanswered)),
+            matches!(error.downcast_ref::<Error>(), Some(Error::Unanswered(_))),
             "{error}"
         );
         assert_eq!(error.to_string(), "no response within 300s");
@@ -478,10 +615,13 @@ mod tests {
         tokio::time::pause();
         let start = tokio::time::Instant::now();
         // Free on the paused clock; fails a regression instead of hanging.
-        let error = tokio::time::timeout(ERROR_BODY_TIMEOUT * 2, success(response, Refusal::PLAIN))
-            .await
-            .expect("classified within the deadline")
-            .expect_err("refused");
+        let error = tokio::time::timeout(
+            ERROR_BODY_TIMEOUT * 2,
+            success(response, Refusal::PLAIN, "POST url"),
+        )
+        .await
+        .expect("classified within the deadline")
+        .expect_err("refused");
 
         assert!(start.elapsed() >= ERROR_BODY_TIMEOUT);
         assert!(
@@ -489,7 +629,7 @@ mod tests {
                 error.downcast_ref::<Error>(),
                 Some(Error::Status { status, message, retry_after, .. })
                     if *status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        && message.is_empty()
+                        && message.is_none()
                         && *retry_after == Some(Duration::from_secs(7))
             ),
             "{error}"
@@ -548,7 +688,7 @@ mod tests {
     fn only_an_overflow_body_on_an_overflow_status_is_marked() {
         let bad_request = reqwest::StatusCode::BAD_REQUEST;
         let marked = |status, body: &str| {
-            status_error(status, body.to_string(), None, Refusal::PLAIN)
+            status_error(status, body.to_string(), None, Refusal::PLAIN, "POST url")
                 .downcast_ref::<ContextOverflow>()
                 .is_some()
         };
@@ -585,12 +725,12 @@ mod tests {
         ));
 
         let body = r#"{"error":{"message":"invalid model"}}"#;
-        let ordinary = status_error(bad_request, body.into(), None, Refusal::PLAIN);
+        let ordinary = status_error(bad_request, body.into(), None, Refusal::PLAIN, "POST url");
         assert!(
             matches!(
                 ordinary.downcast_ref::<Error>(),
                 Some(Error::Status { status, message, .. })
-                    if *status == bad_request && message == body
+                    if *status == bad_request && message.as_deref() == Some(body)
             ),
             "a payload that does not read the body keeps all of it"
         );
@@ -601,8 +741,195 @@ mod tests {
             String::new(),
             None,
             Refusal::PLAIN,
+            "POST url",
         );
         assert_eq!(retry(&limited), Some(Retry { after: None }));
+    }
+
+    /// NewAPI-based proxies' word filter, which they send as an HTTP 500.
+    const SENSITIVE_WORDS: &[u8] = br#"{"error":{"message":"Internal server error. Please try again later. (request id: 2026120116251656541766aDkhDqmh)","type":"api_error","param":"","code":"sensitive_words_detected"},"id":33712,"org_id":"","role":1}"#;
+    /// OpenAI's cybersecurity safeguard.
+    const CYBER_POLICY: &[u8] = br#"{"error":{"message":"This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.","type":"invalid_request_error","param":null,"code":"cyber_policy"}}"#;
+
+    #[tokio::test]
+    async fn a_content_policy_refusal_is_never_retried() {
+        for (status, body, code) in [
+            (500, SENSITIVE_WORDS, "sensitive_words_detected"),
+            (400, CYBER_POLICY, "cyber_policy"),
+        ] {
+            let error = refused(status, body).await;
+            assert_eq!(retry(&error), None, "{status}: {error}");
+            assert!(
+                matches!(
+                    error.downcast_ref::<Error>(),
+                    Some(Error::Denied {
+                        denial: Denial::ContentPolicy { code: matched },
+                        ..
+                    }) if matched == code
+                ),
+                "{status}: {error}"
+            );
+        }
+
+        // The word filter's own message is a generic server error, which
+        // would contradict the code; the safeguard's says why.
+        let filtered = refused(500, SENSITIVE_WORDS).await;
+        assert_eq!(
+            filtered.to_string(),
+            "refused by the provider's content policy (sensitive_words_detected)"
+        );
+        let flagged = refused(400, CYBER_POLICY).await.to_string();
+        assert!(
+            flagged.starts_with(
+                "refused by the provider's content policy (cyber_policy): 400 Bad Request: "
+            ),
+            "{flagged}"
+        );
+        assert!(flagged.contains("possible cybersecurity risk"), "{flagged}");
+    }
+
+    /// OpenAI's refusal for an account with no credit left, as a 429.
+    const INSUFFICIENT_QUOTA: &[u8] = br#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}"#;
+    /// Z.ai's refusal for an account whose balance ran out, with no code.
+    const INSUFFICIENT_BALANCE: &[u8] =
+        br#"{"error":{"message":"Insufficient balance or no resource package. Please recharge."}}"#;
+    /// OpenCode Go's plan limit, under its typed code.
+    const GO_USAGE_LIMIT: &[u8] = br#"{"type":"error","error":{"type":"GoUsageLimitError","message":"You have reached the usage limit of your plan."}}"#;
+
+    #[tokio::test]
+    async fn an_account_out_of_credit_is_not_retried() {
+        for (status, body) in [
+            (429, INSUFFICIENT_QUOTA),
+            (429, INSUFFICIENT_BALANCE),
+            (429, GO_USAGE_LIMIT),
+            (
+                402,
+                br#"{"error":{"message":"Payment required"}}"#.as_slice(),
+            ),
+        ] {
+            let error = refused(status, body).await;
+            assert_eq!(retry(&error), None, "{status}: {error}");
+            assert!(
+                matches!(
+                    error.downcast_ref::<Error>(),
+                    Some(Error::Denied {
+                        denial: Denial::Quota,
+                        ..
+                    })
+                ),
+                "{status}: {error}"
+            );
+            assert!(error.to_string().contains("out of credit"), "{error}");
+            assert!(
+                error.downcast_ref::<ContextOverflow>().is_none(),
+                "{status}: {error}"
+            );
+        }
+    }
+
+    /// Throttles whose wording names a quota or an exhausted limit: a
+    /// wait lifts them, as opencode decided.
+    #[tokio::test]
+    async fn a_throttle_naming_a_quota_stays_retryable() {
+        for body in [
+            // Cerebras's per-minute token throttle.
+            br#"{"message":"Tokens per minute limit exceeded - too many tokens processed.","type":"too_many_tokens_error","param":"quota","code":"token_quota_exceeded"}"#.as_slice(),
+            br#"{"error":{"message":"User 10s request rate limit exhausted (3 of 3).","type":"rate_limit_exceeded","code":null}}"#,
+        ] {
+            let error = refused(429, body).await;
+            assert_eq!(
+                retry(&error),
+                Some(Retry { after: None }),
+                "{}: {error}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    /// How LiteLLM, Z.ai, OpenCode Go and Tencent (through Go) refuse an
+    /// input too long for the window.
+    #[tokio::test]
+    async fn more_providers_overflow_wordings_become_a_context_overflow() {
+        for body in [
+            br#"{"error":{"message":"litellm.ContextWindowExceededError: litellm.BadRequestError: litellm._pre_call_checks: Context Window exceeded for given call. No models have context window large enough for this call.","type":null,"param":null,"code":"400"}}"#.as_slice(),
+            br#"{"error":{"code":"1261","message":"Prompt too long"}}"#,
+            br#"{"error":{"code":"1261","message":"Prompt exceeds max length"}}"#,
+            "{\"error\":{\"code\":\"1261\",\"message\":\"Prompt 超长\"}}".as_bytes(),
+            br#"{"error":{"message":"This text request is too large for the model's configured input limit.","type":"invalid_request_error"}}"#,
+            br#"{"error":{"type":"server_error","message":"Upstream request failed: [400003] Input tokens exceed the model context limit."}}"#,
+        ] {
+            let error = refused(400, body).await;
+            assert!(
+                error.downcast_ref::<ContextOverflow>().is_some(),
+                "{}: {error}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_html_or_empty_refusal_names_the_request_instead() {
+        for body in [
+            b"<!DOCTYPE html>\n<html><head><title>502 Bad Gateway</title></head><body><center><h1>502 Bad Gateway</h1></center><hr><center>nginx</center></body></html>".as_slice(),
+            b"  <HTML><body>Bad gateway</body></HTML>",
+            b"",
+            b" \n",
+        ] {
+            let (url, _) = serve_status(502, body).await;
+            let error = failed(url.clone()).await;
+            assert_eq!(
+                error.to_string(),
+                format!("502 Bad Gateway (POST {url}/null)"),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+            assert_eq!(retry(&error), Some(Retry { after: None }));
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_its_request_without_the_query_or_a_login() {
+        let url = reqwest::Url::parse("https://user:secret@gateway.test/v1/chat?key=sk-1#top")
+            .expect("a url");
+        assert_eq!(
+            target(&reqwest::Method::POST, &url),
+            "POST https://gateway.test/v1/chat"
+        );
+    }
+
+    /// A reasoning model may stream nothing for minutes; DeepSeek asks
+    /// clients to wait at least 15.
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_silent_for_minutes_is_not_stalled() {
+        let start = tokio::time::Instant::now();
+        let late = futures::stream::once(async {
+            tokio::time::sleep(Duration::from_secs(14 * 60)).await;
+            Ok(bytes::Bytes::from_static(b"data: late\n\n"))
+        })
+        .boxed();
+        let ended: Vec<_> = events::<Null, _>(late).collect().await;
+        assert!(
+            matches!(ended.as_slice(), [Err(Error::Incomplete)]),
+            "{ended:?}"
+        );
+        assert!(start.elapsed() >= Duration::from_secs(14 * 60));
+
+        let start = tokio::time::Instant::now();
+        let silent = futures::stream::pending::<Result<bytes::Bytes, Error>>();
+        let stalled: Vec<_> = events::<Null, _>(silent).collect().await;
+        assert!(
+            matches!(stalled.as_slice(), [Err(Error::Stalled)]),
+            "{stalled:?}"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(15 * 60));
+        assert_eq!(
+            stalled[0]
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("stream stalled: nothing arrived for 900s")
+        );
     }
 
     /// Which errors a retry fixes: a transient status, an in-stream error
@@ -615,7 +942,8 @@ mod tests {
         let status = |status, retry_after| {
             boxed(Error::Status {
                 status,
-                message: String::new(),
+                message: None,
+                target: "POST url".into(),
                 retry_after,
                 final_refusal: false,
             })
@@ -683,7 +1011,7 @@ mod tests {
         );
         assert_eq!(retry(&boxed(Error::Stalled)), Some(Retry { after: None }));
         assert_eq!(
-            retry(&boxed(Error::Unanswered)),
+            retry(&boxed(Error::Unanswered(RESPONSE_TIMEOUT))),
             Some(Retry { after: None })
         );
 

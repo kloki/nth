@@ -41,6 +41,9 @@ pub(crate) struct Provider {
 #[derive(Deserialize, Default)]
 pub(crate) struct Model {
     pub(crate) name: Option<String>,
+    /// What it is for, as `chat` or `embedding`; none for a chat model.
+    #[serde(rename = "type")]
+    pub(crate) kind: Option<String>,
     pub(crate) reasoning: Option<bool>,
     /// How its reasoning is steered; empty when it cannot be.
     #[serde(default, deserialize_with = "lenient")]
@@ -57,6 +60,9 @@ pub(crate) struct Model {
     pub(crate) canonical_model_id: Option<String>,
     /// What it takes and gives besides text.
     pub(crate) modalities: Option<Modalities>,
+    /// The line of models it belongs to (`gemini-pro`, `deepseek-flash`),
+    /// which says how long its headers may take to come.
+    pub(crate) family: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -86,7 +92,34 @@ pub(crate) enum ReasoningOption {
 /// thinking budget is picked for, and what an unknown model may take.
 pub(crate) const BUDGET_EFFORTS: [Effort; 3] = [Effort::Low, Effort::Medium, Effort::High];
 
+/// Kinds whose models list text in and out yet cannot answer a chat
+/// request: realtime models run only live voice sessions, and embedding
+/// and reranking models return vectors and scores.
+const NON_CHAT: [&str; 3] = ["realtime", "embedding", "reranking"];
+
 impl Model {
+    /// Whether it can answer a chat request at all.
+    pub(crate) fn chats(&self) -> bool {
+        !self
+            .kind
+            .as_deref()
+            .is_some_and(|kind| NON_CHAT.contains(&kind))
+    }
+
+    /// The largest prompt it takes. The context window also holds the
+    /// reply, so a model can take less than its window as input (GPT-5's
+    /// 272k of 400k), and an input limit above the window cannot be used
+    /// in full.
+    /// A limit of 0, as some entries give, is unknown.
+    pub(crate) fn window(&self) -> Option<u64> {
+        let limit = self.limit.as_ref()?;
+        let known = |limit: Option<u64>| limit.filter(|&tokens| tokens > 0);
+        match (known(limit.input), known(limit.context)) {
+            (Some(input), Some(context)) => Some(input.min(context)),
+            (input, context) => input.or(context),
+        }
+    }
+
     /// Whether it takes images. The catalogue's `attachment` flag disagrees
     /// with its modalities for hundreds of models, so only these count.
     pub(crate) fn takes_images(&self) -> bool {
@@ -161,6 +194,8 @@ where
 #[derive(Deserialize, Default)]
 pub(crate) struct Limit {
     pub(crate) context: Option<u64>,
+    /// Set when it takes less input than its context window.
+    pub(crate) input: Option<u64>,
     pub(crate) output: Option<u64>,
 }
 
@@ -426,16 +461,26 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Result<(Catalog, Bytes), Bo
         .error_for_status()?
         .bytes()
         .await?;
-    Ok((serde_json::from_slice(&body)?, body))
+    let catalog: Catalog = serde_json::from_slice(&body)?;
+    // models.dev has answered `{}`; served and kept, it would replace the
+    // good copy on disk and leave every model on chat completions.
+    if catalog.is_empty() {
+        return Err("models.dev sent an empty catalogue".into());
+    }
+    Ok((catalog, body))
 }
 
-/// The catalogue kept at `path`; none when it is missing or unreadable, as
-/// for a run that never fetched one.
+/// The catalogue kept at `path`; none when it is missing, unreadable or
+/// empty, as for a run that never fetched one.
 async fn read_cache(path: PathBuf) -> Option<Catalog> {
-    tokio::task::spawn_blocking(move || serde_json::from_slice(&std::fs::read(path).ok()?).ok())
-        .await
-        .ok()
-        .flatten()
+    tokio::task::spawn_blocking(move || {
+        serde_json::from_slice::<Catalog>(&std::fs::read(path).ok()?)
+            .ok()
+            .filter(|catalog| !catalog.is_empty())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Keeps `body` at `path`, written aside and renamed over so another nth
@@ -773,6 +818,31 @@ mod tests {
             () = tokio::time::sleep(Duration::from_millis(200)) => {}
         }
         assert_eq!(answered.load(SeqCst), 2, "no second fetch in the backoff");
+    }
+
+    #[tokio::test]
+    async fn an_empty_fetch_leaves_the_cached_catalogue_as_it_was() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = cached(&dir);
+        let (url, _) = testing::serve_many(vec![(200, b"{}")]).await;
+        let snapshot = Snapshot::at(url.clone(), Some(cache.clone()));
+        assert!(snapshot.get().await.expect("cached").contains_key("cached"));
+
+        let served = snapshot.fetch(&url).await.expect("still served");
+        assert!(served.contains_key("cached"), "not the empty one");
+        assert!(snapshot.state().cached, "the network is still tried");
+        assert!(snapshot.state().failed_at.is_some(), "counted as a failure");
+        assert_eq!(std::fs::read(&cache).expect("kept"), CACHED);
+    }
+
+    #[tokio::test]
+    async fn an_empty_cache_serves_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = dir.path().join("models.json");
+        std::fs::write(&cache, "{}").expect("writes");
+        let snapshot = Snapshot::at(refused(), Some(cache));
+        assert!(snapshot.get().await.is_none());
+        assert!(!snapshot.state().cached);
     }
 
     #[tokio::test]

@@ -16,7 +16,10 @@ use nth_session::{
 use ratatui::text::Line;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::after_write::{self, Note};
+use super::{
+    after_write::{self, Note},
+    escapes,
+};
 use crate::{rich::Link, settings::ChatSettings};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -337,7 +340,9 @@ impl Transcript {
                     }
                     *state = match result {
                         Ok(_) => ToolState::Done,
-                        Err(e) => ToolState::Failed(e.lines().next().unwrap_or_default().into()),
+                        Err(e) => ToolState::Failed(
+                            escapes::strip(e).lines().next().unwrap_or_default().into(),
+                        ),
                     };
                     *lines = None;
                 }
@@ -462,6 +467,7 @@ impl Transcript {
 /// of a command's output, where it has got to, but the top of a file, where
 /// it says what it is.
 fn keep_output(tool: &str, output: &mut Vec<String>, text: &str) {
+    let text = escapes::strip(text);
     let lines = text.lines().map(|line| line.replace('\t', "    "));
     if tool == "bash" {
         output.extend(lines);

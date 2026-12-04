@@ -5,31 +5,45 @@
 mod event;
 mod wire;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use futures::stream::BoxStream;
 use nth_protocol::{BoxError, Request, StreamEvent, ToolCall, Usage};
 
 use crate::{
     auth::Auth,
-    http::{self, transient},
+    http::{self, Denial, transient},
     stream::{self, Error, Flow, Out, Protocol, Refusal},
 };
 
 /// An error chunk, which gateways such as OpenRouter send after the 200
 /// status for a rate limit, an overload or a refusal, with the HTTP status
-/// it stands for when the chunk gave one. Retried only by that status: a
-/// symbolic code such as `rate_limit_exceeded` says nothing every gateway
-/// agrees on.
-pub(crate) fn provider_error(message: String, status: Option<reqwest::StatusCode>) -> Error {
+/// it stands for when the chunk gave one and its error `codes`
+/// ([`http::error_codes`]). Retried only by that status: a symbolic code
+/// such as `rate_limit_exceeded` says nothing every gateway agrees on. The
+/// codes only name what no wait fixes, a content policy or an account out
+/// of credit, which is a [`Error::Denied`] whatever the status.
+pub(crate) fn provider_error(
+    message: String,
+    status: Option<reqwest::StatusCode>,
+    codes: &[String],
+) -> Error {
     let overflow = status.is_some_and(|status| http::context_overflow(status, &message));
-    Error::Provider {
-        message: match status {
-            Some(status) => format!("provider error {status}: {message}"),
-            None => format!("provider error: {message}"),
+    match Denial::of(codes, status, &message) {
+        // A denial names its kind (and a content policy its code) itself,
+        // so it keeps the gateway's own words alone, if they say why.
+        Some(denial) if !overflow => Error::Denied {
+            message: (stream::says_why(&denial, status) && !message.is_empty()).then_some(message),
+            denial,
         },
-        retryable: status.is_some_and(transient),
-        overflow,
+        _ => Error::Provider {
+            message: match status {
+                Some(status) => format!("provider error {status}: {message}"),
+                None => format!("provider error: {message}"),
+            },
+            retryable: status.is_some_and(transient),
+            overflow,
+        },
     }
 }
 
@@ -45,12 +59,13 @@ impl Client {
 
     /// `cache_key` goes out as `prompt_cache_key`: only to a provider known
     /// to take it ([`takes_cache_key`]), since strict ones refuse a field
-    /// they do not know.
+    /// they do not know. `wait` is how long its headers may take.
     pub(crate) async fn stream(
         &self,
         request: Request<'_>,
         cache_key: Option<&str>,
         auth: &Auth,
+        wait: Duration,
     ) -> Result<BoxStream<'static, Result<StreamEvent, BoxError>>, BoxError> {
         let builder = auth.bearer(self.0.post()).json(&wire::body(
             request.model,
@@ -59,7 +74,7 @@ impl Client {
             request.messages,
             request.tools,
         ));
-        stream::send::<State>(builder, &request, Refusal::PLAIN).await
+        stream::send::<State>(builder, &request, Refusal::PLAIN, wait).await
     }
 }
 
@@ -141,25 +156,26 @@ impl Protocol for State {
 
     fn finish(&mut self, out: &mut Out) {
         let calls = std::mem::take(&mut self.calls);
-        if self.finish_reason.as_deref() == Some("length") {
-            stream::cut(self.text, !calls.is_empty(), out);
-            return;
-        }
-        // Some servers send no id. The result has to name its call, a
-        // server that checks ids refuses an empty one, and Anthropic refuses
-        // one the history already holds should the session switch to Claude,
-        // so the reply gets a random part shared by its calls and each call
-        // its place in the reply.
-        let reply = calls
-            .values()
-            .any(|call| call.id.is_empty())
-            .then(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
-        out.extend(calls.into_iter().map(|(index, mut call)| {
-            if let Some(reply) = reply.as_deref().filter(|_| call.id.is_empty()) {
-                call.id = format!("call_{reply}_{index}");
+        match self.finish_reason.as_deref() {
+            Some("length") => return stream::cut(self.text, !calls.is_empty(), out),
+            // Z.AI says `sensitive` for a reply its safety review blocked.
+            Some("content_filter" | "sensitive") => {
+                return stream::filtered(self.text, !calls.is_empty(), out);
             }
-            Ok(StreamEvent::ToolCall(call))
-        }));
+            // Z.AI stops with it when the prompt and the reply fill the
+            // window: compacting, as for a request refused as too long, is
+            // what lets it answer.
+            Some(reason @ "model_context_window_exceeded") => {
+                out.push_back(Err(stream::window_filled(reason)));
+                return;
+            }
+            _ => {}
+        }
+        out.extend(
+            stream::with_ids(calls)
+                .into_values()
+                .map(|call| Ok(StreamEvent::ToolCall(call))),
+        );
     }
 }
 
@@ -199,9 +215,12 @@ mod tests {
     use nth_protocol::{ContextOverflow, Retry};
 
     use super::*;
-    use crate::testing::{
-        chunks, reports_output, retry, runs_no_tools, serve_once, serve_status, text, until,
-        without_text,
+    use crate::{
+        http::RESPONSE_TIMEOUT,
+        testing::{
+            chunks, reports_output, retry, runs_no_tools, serve_once, serve_status, text, until,
+            without_text,
+        },
     };
 
     fn events<S>(bytes: S) -> impl futures::Stream<Item = Result<StreamEvent, Error>>
@@ -489,7 +508,7 @@ mod tests {
         let (url, _) = serve_status(400, OVERFLOW).await;
         let client = Client::new(reqwest::Client::new(), url);
         let error = client
-            .stream(request(), None, &Auth::Key("key".into()))
+            .stream(request(), None, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
             .err()
             .expect("refused");
@@ -504,7 +523,7 @@ mod tests {
         let (url, _) = serve_once(BODY).await;
         let client = Client::new(reqwest::Client::new(), url);
         let events: Vec<_> = client
-            .stream(request(), None, &Auth::Key("key".into()))
+            .stream(request(), None, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
             .expect("streams")
             .collect()
@@ -516,6 +535,104 @@ mod tests {
         assert_eq!(retry(error), None, "compacting, not retrying, is the fix");
     }
 
+    /// The cut fixture, stopped for `reason` rather than its length.
+    fn finished_for(reason: &str) -> String {
+        std::str::from_utf8(CUT).expect("utf-8 fixture").replace(
+            "\"finish_reason\":\"length\"",
+            &format!("\"finish_reason\":\"{reason}\""),
+        )
+    }
+
+    /// OpenAI's `content_filter`, and Z.AI's `sensitive` for a reply its
+    /// safety review blocked.
+    #[tokio::test]
+    async fn a_filtered_reply_says_so() {
+        for reason in ["content_filter", "sensitive"] {
+            let input = finished_for(reason);
+            let events = replay_bytes(input.as_bytes(), input.len()).await;
+            assert_eq!(
+                text(events),
+                [
+                    "The essay so far".to_string(),
+                    " runs lo".into(),
+                    format!("\n\n{}", stream::FILTER_NOTE)
+                ],
+                "{reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_filtered_reply_runs_none_of_its_calls() {
+        let fixture = std::str::from_utf8(FIXTURE).expect("utf-8 fixture");
+        let input = fixture.replace(
+            "\"finish_reason\":\"tool_calls\"",
+            "\"finish_reason\":\"content_filter\"",
+        );
+        let events = replay_bytes(input.as_bytes(), input.len()).await;
+        assert!(runs_no_tools(&events));
+        assert_eq!(
+            text(events).last().map(String::as_str),
+            Some(format!("\n\n{}", stream::FILTER_NOTE_WITH_CALLS).as_str())
+        );
+    }
+
+    /// Z.AI stops with it when the prompt and the reply fill the window.
+    #[tokio::test]
+    async fn a_reply_that_filled_the_window_is_a_context_overflow() {
+        let input = finished_for("model_context_window_exceeded");
+        let events = replay_bytes(input.as_bytes(), input.len()).await;
+        assert!(runs_no_tools(&events));
+        let Some(Err(error)) = events.last() else {
+            panic!("expected an error, got {events:?}");
+        };
+        assert!(
+            matches!(
+                error,
+                Error::Provider {
+                    overflow: true,
+                    retryable: false,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A gateway's word filter or an account out of credit reported after
+    /// the 200 status, with the 500 or 429 it stands for: no wait fixes
+    /// either, whatever the status says.
+    #[tokio::test]
+    async fn an_in_stream_refusal_no_wait_fixes_is_not_retried() {
+        for (body, expected) in [
+            (
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+                  data: {\"error\":{\"message\":\"Internal server error.\",\"type\":\"api_error\",\"code\":\"sensitive_words_detected\",\"status\":500}}\n\n"
+                    .as_slice(),
+                // The 500's generic message would contradict the code.
+                "refused by the provider's content policy (sensitive_words_detected)",
+            ),
+            (
+                b"data: {\"error\":{\"message\":\"You exceeded your current quota.\",\"type\":\"insufficient_quota\",\"code\":429}}\n\n",
+                "the account is out of credit or over its plan's limit: You exceeded your current quota.",
+            ),
+        ] {
+            let (url, _) = serve_once(body).await;
+            let client = Client::new(reqwest::Client::new(), url);
+            let events: Vec<_> = client
+                .stream(request(), None, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
+                .await
+                .expect("streams")
+                .collect()
+                .await;
+            let Some(Err(error)) = events.last() else {
+                panic!("expected an error, got {events:?}");
+            };
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(retry(error), None, "{error}");
+        }
+    }
+
     /// An ordinary refusal that says nothing about a limit.
     const ORDINARY: &[u8] =
         br#"{"error":{"message":"invalid model","type":"invalid_request_error"}}"#;
@@ -525,7 +642,7 @@ mod tests {
         let (url, _) = serve_status(400, ORDINARY).await;
         let client = Client::new(reqwest::Client::new(), url);
         let error = client
-            .stream(request(), None, &Auth::Key("key".into()))
+            .stream(request(), None, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
             .err()
             .expect("refused");
@@ -536,7 +653,7 @@ mod tests {
                 error.downcast_ref::<Error>(),
                 Some(Error::Status { status, message, .. })
                     if *status == reqwest::StatusCode::BAD_REQUEST
-                        && message.as_bytes() == ORDINARY
+                        && message.as_deref().map(str::as_bytes) == Some(ORDINARY)
             ),
             "{error}"
         );
@@ -547,7 +664,7 @@ mod tests {
     #[test]
     fn only_transient_errors_are_retryable() {
         let in_stream = |status: Option<reqwest::StatusCode>| -> BoxError {
-            Box::new(provider_error("from the gateway".into(), status))
+            Box::new(provider_error("from the gateway".into(), status, &[]))
         };
         assert_eq!(
             retry(&in_stream(Some(reqwest::StatusCode::TOO_MANY_REQUESTS))),

@@ -4,25 +4,39 @@
 mod event;
 mod wire;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use futures::stream::BoxStream;
 use nth_protocol::{BoxError, Request, StreamEvent, ToolCall, Usage};
 
 use crate::{
     auth::Auth,
+    http::Denial,
     stream::{self, Error, Flow, Out, Protocol, Refusal},
 };
 
 /// An `error` event or a failed response, sent after the 200 status;
 /// also a response stopped for a reason other than its length. Retried
-/// for a rate limit or a server failure.
+/// for a rate limit or a server failure; a content policy or an account
+/// out of credit is a [`Error::Denied`].
 pub(crate) fn provider_error(kind: String, message: String) -> Error {
     let retryable = matches!(kind.as_str(), "rate_limit_exceeded" | "server_error");
-    Error::Provider {
-        message: format!("provider error {kind}: {message}"),
-        retryable,
-        overflow: false,
+    // A denial names its kind (and a content policy its code) itself, so
+    // it keeps the provider's own words alone.
+    match Denial::of(&[kind.to_ascii_lowercase()], None, &message) {
+        Some(denial) => Error::Denied {
+            denial,
+            message: (!message.is_empty()).then_some(message),
+        },
+        None => Error::Provider {
+            message: if kind.is_empty() {
+                format!("provider error: {message}")
+            } else {
+                format!("provider error {kind}: {message}")
+            },
+            retryable,
+            overflow: false,
+        },
     }
 }
 
@@ -38,8 +52,9 @@ pub(crate) const REFUSAL: Refusal = Refusal {
 };
 
 /// A ChatGPT plan refusal that no wait fixes: a usage limit (a 429 whose
-/// reset OpenAI does not say), an account or workspace that may not use
-/// its plan, or a request the plan does not cover. The 503 ones
+/// reset OpenAI does not say, or the cap a workspace admin set for its
+/// member), an account or workspace that may not use its plan, or a
+/// request the plan does not cover. The 503 ones
 /// (`subscription_sharing_usage_unavailable`,
 /// `subscription_sharing_user_unavailable`) are retried as usual.
 fn final_refusal(body: &str) -> bool {
@@ -48,6 +63,7 @@ fn final_refusal(body: &str) -> bool {
             error.error.code.as_deref(),
             Some(
                 "subscription_sharing_usage_limit_exceeded"
+                    | "subscription_sharing_workplace_individual_usage_limit_exceeded"
                     | "subscription_sharing_user_not_eligible"
                     | "subscription_sharing_unsupported_capability"
                     | "subscription_sharing_route_not_supported"
@@ -67,12 +83,14 @@ impl Client {
     }
 
     /// `reasons` is whether the model is known to reason, which asks for
-    /// its summary even when the effort is left to it.
+    /// its summary even when the effort is left to it; `wait` is how long
+    /// its headers may take.
     pub(crate) async fn stream(
         &self,
         request: Request<'_>,
         reasons: bool,
         auth: &Auth,
+        wait: Duration,
     ) -> Result<BoxStream<'static, Result<StreamEvent, BoxError>>, BoxError> {
         let builder = auth.bearer(self.0.post()).json(&wire::body(
             request.model,
@@ -82,7 +100,7 @@ impl Client {
             request.messages,
             request.tools,
         ));
-        stream::send::<State>(builder, &request, REFUSAL).await
+        stream::send::<State>(builder, &request, REFUSAL, wait).await
     }
 }
 
@@ -140,8 +158,12 @@ impl Protocol for State {
                     arguments = "{}".into();
                 }
                 self.called = true;
+                // A call whose place a gateway left out goes after the
+                // others rather than over one of them.
+                let index = output_index
+                    .unwrap_or_else(|| self.calls.keys().next_back().map_or(0, |last| last + 1));
                 self.calls.insert(
-                    output_index,
+                    index,
                     ToolCall {
                         id: call_id,
                         name,
@@ -151,7 +173,8 @@ impl Protocol for State {
             }
             event::Event::Completed { response } => {
                 usage(&response, out);
-                let calls = std::mem::take(&mut self.calls);
+                // A gateway may send a call's id as `null`.
+                let calls = stream::with_ids(std::mem::take(&mut self.calls));
                 out.extend(calls.into_values().map(|c| Ok(StreamEvent::ToolCall(c))));
                 return Flow::Done;
             }
@@ -197,8 +220,11 @@ mod tests {
     use nth_protocol::{ContextOverflow, Retry};
 
     use super::*;
-    use crate::testing::{
-        chunks, reports_output, retry, runs_no_tools, serve_status, text, until, without_text,
+    use crate::{
+        http::RESPONSE_TIMEOUT,
+        testing::{
+            chunks, reports_output, retry, runs_no_tools, serve_status, text, until, without_text,
+        },
     };
 
     fn events<S>(bytes: S) -> impl futures::Stream<Item = Result<StreamEvent, Error>>
@@ -394,6 +420,109 @@ mod tests {
         );
     }
 
+    /// Gateways send `null` for fields they leave out.
+    #[tokio::test]
+    async fn null_fields_count_as_absent() {
+        let input = b"data: {\"type\":\"response.created\",\"response\":null}\n\n\
+            data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":null,\"delta\":\"Hi\"}\n\n\
+            data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":null}\n\n\
+            data: {\"type\":\"response.reasoning_summary_part.added\",\"item_id\":\"rs_1\",\"output_index\":1,\"summary_index\":null}\n\n\
+            data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"delta\":null}\n\n\
+            data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":null}\n\n\
+            data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":null}\n\n\
+            data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":null,\"call_id\":\"call_1\",\"name\":\"glob\",\"arguments\":null,\"namespace\":null}}\n\n\
+            data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":null,\"call_id\":\"call_1\",\"name\":\"glob\",\"arguments\":null,\"namespace\":null}}\n\n\
+            data: {\"type\":\"response.output_item.done\",\"output_index\":null,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n\
+            data: {\"type\":\"response.completed\",\"response\":{\"id\":null,\"output\":null,\"error\":null,\"incomplete_details\":{\"reason\":null},\"usage\":{\"input_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":null,\"cache_write_tokens\":null},\"output_tokens\":null,\"output_tokens_details\":{\"reasoning_tokens\":null}}}}\n\n";
+        let events = replay_bytes(input, input.len()).await;
+        let events: Vec<_> = events.into_iter().map(|e| e.expect("valid")).collect();
+        assert_eq!(
+            events,
+            [
+                StreamEvent::TextDelta("Hi".into()),
+                StreamEvent::Usage(Usage {
+                    input: 5,
+                    output: 0,
+                    cache_read: None,
+                    cache_write: None,
+                    reasoning: None,
+                }),
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "glob".into(),
+                    arguments: "{}".into(),
+                }),
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call_2".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }),
+            ]
+        );
+    }
+
+    /// A call whose id a gateway sent as `null`, or left out, gets one of
+    /// its own, never an empty one the next request is refused for.
+    #[tokio::test]
+    async fn a_call_without_an_id_gets_one() {
+        let input = b"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":null,\"name\":\"read\",\"arguments\":\"{}\"}}\n\n\
+            data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_kept\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n\
+            data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"name\":\"glob\",\"arguments\":\"{}\"}}\n\n\
+            data: {\"type\":\"response.completed\",\"response\":{}}\n\n";
+        let events = replay_bytes(input, input.len()).await;
+        let ids: Vec<String> = events
+            .into_iter()
+            .filter_map(|e| match e.expect("valid") {
+                StreamEvent::ToolCall(call) => Some(call.id),
+                _ => None,
+            })
+            .collect();
+        let [first, kept, third] = ids.as_slice() else {
+            panic!("three calls: {ids:?}");
+        };
+        assert_eq!(kept, "call_kept");
+        let reply = first.strip_suffix("_0").expect("index 0");
+        assert!(
+            reply.starts_with("call_") && reply.len() > "call_".len(),
+            "{first}"
+        );
+        assert_eq!(*third, format!("{reply}_2"));
+    }
+
+    /// Gateways send frames without a `type` as keep-alives, and some
+    /// carry an error in one.
+    #[tokio::test]
+    async fn untyped_frames_are_skipped_unless_they_carry_an_error() {
+        let fixture = std::str::from_utf8(FIXTURE).expect("utf-8 fixture");
+        let input = fixture.replace(
+            "event: response.completed",
+            "data: {}\n\ndata: {\"gateway\":\"keep-alive\"}\n\ndata: {\"error\":null}\n\nevent: response.completed",
+        );
+        assert_ne!(input, fixture);
+        let events = replay_bytes(input.as_bytes(), input.len()).await;
+        let events: Vec<_> = events.into_iter().map(|e| e.expect("valid")).collect();
+        assert_eq!(events, replay(FIXTURE.len()).await);
+
+        for (frame, message) in [
+            (
+                "data: {\"error\":{\"type\":\"server_error\",\"message\":\"Upstream failed\"}}\n\n",
+                "provider error server_error: Upstream failed",
+            ),
+            (
+                "data: {\"error\":\"Response with id=resp_1 not found\"}\n\n",
+                "provider error: Response with id=resp_1 not found",
+            ),
+        ] {
+            let input = [fixture_until("event: response.completed"), frame.as_bytes()].concat();
+            let events = replay_bytes(&input, input.len()).await;
+            assert!(runs_no_tools(&events));
+            let Some(Err(error)) = events.last() else {
+                panic!("expected an error, got {events:?}");
+            };
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
     /// A call enters the reply only once its item is done, so one cut
     /// mid-arguments is known from its item having begun.
     #[tokio::test]
@@ -419,6 +548,8 @@ mod tests {
         );
     }
 
+    /// Stopped by the content filter, it is a content-policy refusal,
+    /// never retried.
     #[tokio::test]
     async fn a_response_stopped_for_another_reason_is_the_error() {
         let fixture = std::str::from_utf8(FIXTURE).expect("utf-8 fixture");
@@ -432,8 +563,9 @@ mod tests {
         assert!(
             matches!(
                 events.last(),
-                Some(Err(Error::Provider { message, retryable: false, .. }))
-                    if message == "provider error content_filter: response stopped early"
+                Some(Err(Error::Denied { denial: Denial::ContentPolicy { code }, message }))
+                    if code == "content_filter"
+                        && message.as_deref() == Some("response stopped early")
             ),
             "{events:?}"
         );
@@ -461,12 +593,43 @@ mod tests {
         );
     }
 
+    /// A refusal reported after the 200 status that no wait fixes: one by
+    /// a content policy, and an account out of credit.
+    #[tokio::test]
+    async fn an_error_event_no_wait_fixes_is_not_retried() {
+        for (event, expected) in [
+            (
+                br#"{"type":"error","sequence_number":1,"code":"cyber_policy","message":"This content was flagged for possible cybersecurity risk.","param":null}"#.as_slice(),
+                "refused by the provider's content policy",
+            ),
+            (
+                br#"{"type":"error","code":"insufficient_quota","message":"You exceeded your current quota.","param":null}"#,
+                "out of credit",
+            ),
+        ] {
+            let input = [
+                fixture_until("event: response.output_item.added"),
+                b"event: error\ndata: ",
+                event,
+                b"\n\n",
+            ]
+            .concat();
+            let events = replay_bytes(&input, input.len()).await;
+            let Some(Err(error)) = events.into_iter().last() else {
+                panic!("expected an error");
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+            let error: BoxError = Box::new(error);
+            assert_eq!(retry(&error), None, "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn an_overflow_refusal_becomes_a_context_overflow() {
         let (url, _) = serve_status(400, OVERFLOW).await;
         let client = Client::new(reqwest::Client::new(), url);
         let error = client
-            .stream(request(), false, &Auth::Key("key".into()))
+            .stream(request(), false, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
             .err()
             .expect("refused");
@@ -482,7 +645,7 @@ mod tests {
         let (url, _) = serve_status(400, ORDINARY).await;
         let client = Client::new(reqwest::Client::new(), url);
         let error = client
-            .stream(request(), false, &Auth::Key("key".into()))
+            .stream(request(), false, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
             .err()
             .expect("refused");
@@ -492,7 +655,7 @@ mod tests {
             matches!(
                 error.downcast_ref::<Error>(),
                 Some(Error::Status { status, message, .. })
-                    if *status == reqwest::StatusCode::BAD_REQUEST && message == "invalid model"
+                    if *status == reqwest::StatusCode::BAD_REQUEST && message.as_deref() == Some("invalid model")
             ),
             "{error}"
         );
@@ -525,6 +688,7 @@ mod tests {
                 serde_json::json!({"error": {"code": code, "message": "plan says no"}}).to_string(),
                 None,
                 REFUSAL,
+                "POST url",
             )
         };
         let limited = refused(429, "subscription_sharing_usage_limit_exceeded");
@@ -532,6 +696,14 @@ mod tests {
         assert!(limited.to_string().contains("plan says no"), "{limited}");
         assert_eq!(
             retry(&refused(403, "subscription_sharing_user_not_eligible")),
+            None
+        );
+        // A cap the workspace admin set for this member.
+        assert_eq!(
+            retry(&refused(
+                429,
+                "subscription_sharing_workplace_individual_usage_limit_exceeded"
+            )),
             None
         );
         assert_eq!(

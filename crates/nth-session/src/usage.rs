@@ -280,8 +280,9 @@ pub fn steps(count: u32) -> String {
 pub fn short(tokens: u64) -> String {
     match tokens {
         0..1_000 => tokens.to_string(),
-        1_000..10_000 => format!("{:.1}k", tokens as f64 / 1e3),
-        10_000..1_000_000 => format!("{}k", tokens / 1_000),
+        1_000..9_950 => format!("{:.1}k", tokens as f64 / 1e3),
+        // The tenths arm would print these as 10.0k.
+        9_950..1_000_000 => format!("{}k", (tokens / 1_000).max(10)),
         _ => format!("{:.1}M", tokens as f64 / 1e6),
     }
 }
@@ -437,6 +438,14 @@ mod tests {
         assert_eq!(short(4_250), "4.2k");
         assert_eq!(short(40_000), "40k");
         assert_eq!(short(10_527_843), "10.5M");
+    }
+
+    #[test]
+    fn a_count_that_rounds_to_ten_k_reads_as_10k() {
+        assert_eq!(short(9_949), "9.9k");
+        assert_eq!(short(9_950), "10k");
+        assert_eq!(short(9_999), "10k");
+        assert_eq!(short(10_000), "10k");
     }
 
     #[test]

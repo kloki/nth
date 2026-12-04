@@ -93,7 +93,9 @@ pub(crate) fn build(input: Projection<'_>) -> Preview {
     });
     let mut budget = Budget {
         context_window: input.context_window,
-        output_reserve: input.policy.reserved(input.max_output),
+        output_reserve: input
+            .policy
+            .reserved(input.context_window, input.max_output),
         usable: input.policy.usable(input.context_window, input.max_output),
         ..Budget::default()
     };

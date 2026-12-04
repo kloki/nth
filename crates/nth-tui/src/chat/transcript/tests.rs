@@ -672,3 +672,27 @@ fn replay_hides_instructions_attached_to_a_read() {
 
     assert_eq!(outputs(&t), [vec!["1: fn main() {}".to_string()]]);
 }
+
+#[test]
+fn escapes_in_a_tool_error_or_output_never_reach_the_screen() {
+    let mut t = transcript();
+    t.apply(&Event::ToolStarted(call("1")));
+    t.apply(&Event::ToolOutput {
+        call_id: "1".into(),
+        text: "\x1b[1mwarning\x1b[0m: unused\n".into(),
+    });
+    t.apply(&Event::ToolFinished {
+        call: call("1"),
+        result: Err("\x1b[31merror\x1b[0m: \x1b]8;;file:///a\x07no such file\x1b]8;;\x07".into()),
+    });
+
+    assert_eq!(
+        t.entries().next(),
+        Some(&Entry::Tool {
+            call: call("1"),
+            state: ToolState::Failed("error: no such file".into()),
+            output: vec!["warning: unused".into()],
+            notes: Vec::new(),
+        })
+    );
+}

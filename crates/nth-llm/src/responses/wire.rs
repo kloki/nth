@@ -3,6 +3,8 @@
 use nth_protocol::{Effort, Message, ToolSpec};
 use serde_json::{Value, json};
 
+use crate::wire::safe_name;
+
 /// `reasons` is whether the model is known to reason: its summary
 /// is then asked for even when the effort is left to the model.
 pub(super) fn body(
@@ -89,7 +91,7 @@ fn items(message: &Message) -> Vec<Value> {
                     json!({
                         "type": "function_call",
                         "call_id": c.id,
-                        "name": c.name,
+                        "name": safe_name(&c.name),
                         "arguments": c.arguments,
                     })
                 }))
@@ -240,5 +242,26 @@ mod tests {
                 ],
             })]
         );
+    }
+
+    /// A model may call a name no tool declares, such as `a.b.c`; replayed
+    /// as it was, it gets the request refused.
+    #[test]
+    fn an_undeclared_tool_name_goes_back_in_a_form_the_api_takes() {
+        let names = |name: &str| {
+            let reply = Message::Assistant(AssistantMessage {
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                }],
+                ..AssistantMessage::default()
+            });
+            items(&reply)[0]["name"].clone()
+        };
+        assert_eq!(names("a.b.c"), "a_b_c");
+        assert_eq!(names("mcp:read file"), "mcp_read_file");
+        assert_eq!(names(""), "_");
+        assert_eq!(names("read-file_2"), "read-file_2");
     }
 }

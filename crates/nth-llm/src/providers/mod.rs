@@ -964,6 +964,64 @@ mod tests {
         Snapshot::of(serde_json::from_value(catalog).expect("a valid catalogue"))
     }
 
+    /// Gemini may send no headers for minutes while it thinks before a
+    /// large tool call, and DeepSeek while a request waits in its queue, so
+    /// their families wait twice as long as the rest.
+    #[tokio::test(start_paused = true)]
+    async fn slow_starting_families_wait_longer_for_the_headers() {
+        for (family, wait) in [
+            (Some("deepseek-pro"), 600),
+            (Some("gemini-flash"), 600),
+            (Some("kimi"), 300),
+            (None, 300),
+        ] {
+            let url = crate::testing::serve_silent().await;
+            let catalog = serde_json::json!({
+                "lyceum": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "api": url,
+                    "models": {"slow": {"family": family}},
+                },
+            });
+            let providers = Providers::build(
+                vec![EndpointConfig {
+                    base_url: url,
+                    ..endpoint("lyceum")
+                }],
+                Vec::new(),
+                "lyceum/slow",
+                reqwest::Client::new(),
+                Snapshot::of(serde_json::from_value(catalog).expect("a valid catalogue")),
+            )
+            .expect("one provider");
+            let request = Request {
+                model: "lyceum/slow",
+                session_id: "ses_1",
+                parent_session_id: None,
+                effort: Default::default(),
+                messages: &[],
+                tools: &[],
+            };
+            let start = tokio::time::Instant::now();
+            // Free on the paused clock; fails a regression instead of hanging.
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(1200),
+                providers.stream(request),
+            )
+            .await
+            .expect("gave up within the deadline")
+            .err()
+            .expect("unanswered");
+
+            assert_eq!(
+                error.to_string(),
+                format!("no response within {wait}s"),
+                "{family:?}"
+            );
+            assert!(start.elapsed() >= std::time::Duration::from_secs(wait));
+        }
+    }
+
     #[tokio::test]
     async fn requests_carry_the_session_and_its_parent() {
         let (head, _) = sent(

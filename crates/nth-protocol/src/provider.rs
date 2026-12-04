@@ -297,7 +297,9 @@ pub struct ModelInfo {
     /// else the id the endpoint knows it by.
     pub id: String,
     pub name: Option<String>,
-    /// Context window in tokens.
+    /// The largest prompt the model takes, in tokens: the smaller of its
+    /// input limit and its context window, which also holds the reply.
+    /// Compaction reads it as the usable input window.
     pub context: Option<u64>,
     /// Maximum output tokens.
     pub output: Option<u64>,
@@ -385,10 +387,11 @@ impl ModelInfo {
 }
 
 /// A token count, rounded to the nearest, with a decimal only where a
-/// window like 1.5M would otherwise read as 1M.
+/// window like 1.5M would otherwise read as 1M. A count that rounds to a
+/// thousand k is shown in M, never as `1000k`.
 fn tokens(n: u64) -> String {
     match n {
-        1_000_000.. => match (n + 50_000) / 100_000 {
+        999_500.. => match (n + 50_000) / 100_000 {
             tenths if tenths % 10 == 0 => format!("{}M", tenths / 10),
             tenths => format!("{}.{}M", tenths / 10, tenths % 10),
         },
@@ -563,6 +566,15 @@ mod tests {
             ..model
         };
         assert_eq!(rounded.limits(), "1M ctx · 66k out");
+    }
+
+    #[test]
+    fn a_count_that_rounds_to_a_thousand_k_reads_as_one_m() {
+        assert_eq!(tokens(999), "999");
+        assert_eq!(tokens(999_499), "999k");
+        assert_eq!(tokens(999_500), "1M");
+        assert_eq!(tokens(999_999), "1M");
+        assert_eq!(tokens(1_000_000), "1M");
     }
 
     #[test]
