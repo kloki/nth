@@ -332,9 +332,10 @@ pub(crate) async fn run_to_exit(
             None => Some(exit.await),
         }
     };
-    // Kept, not dropped, until the end: a caller that heeds a cancel through
-    // it (bash) is still listening while a failed command's group is ended
-    // and the pipe drained, so the exit it already has is not thrown away.
+    // Polled until the group is ended, so a caller that heeds a cancel
+    // through it (bash) still listens while a failed command's group ends,
+    // and the exit it already has is not thrown away. It is not dropped
+    // before the drain either, which stays within the loop's grace.
     tokio::pin!(stop);
     let outcome = tokio::select! {
         biased;

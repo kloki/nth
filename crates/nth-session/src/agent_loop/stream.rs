@@ -505,6 +505,9 @@ mod tests {
             error.to_string(),
             format!("Can't reach {UNREACHABLE_HOST}. Check the network connection.")
         );
+        let source =
+            std::error::Error::source(error.as_ref()).expect("the client's error behind it");
+        assert!(source.is::<Unreachable>(), "{source:?}");
         let waited = started.elapsed();
         assert!(
             waited >= UNREACHABLE_WINDOW && waited < UNREACHABLE_WINDOW + RETRY_MAX_DELAY,
