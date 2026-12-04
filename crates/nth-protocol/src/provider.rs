@@ -415,6 +415,17 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// The host `error`, one [`Provider::retry`] retries, says this machine
+    /// has no network path to: its name did not resolve, or there is no
+    /// route or interface to it. The loop retries such a failure on a
+    /// budget of its own, much longer than the general one, since the
+    /// outage behind it (a dropped VPN, a router restarting, a laptop
+    /// between networks) outlasts that. The default never says so.
+    fn unreachable(&self, error: &BoxError) -> Option<String> {
+        let _ = error;
+        None
+    }
+
     /// `model` as the listing names it, so an id written by hand (an
     /// agent's frontmatter, a saved session) shows and compares like a
     /// picked one. The default, for a provider fronting one endpoint,

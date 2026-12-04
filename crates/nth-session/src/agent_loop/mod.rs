@@ -25,7 +25,7 @@ use nth_protocol::{
     AssistantMessage, BoxError, ContextOverflow, Effort, Event, Message, Phase, Provider, Request,
     Tool, ToolContext, ToolSpec, Usage,
 };
-pub(crate) use stream::Stop;
+pub(crate) use stream::{Retries, Stop};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 

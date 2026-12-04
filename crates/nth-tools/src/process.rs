@@ -1,7 +1,8 @@
 //! Running shell commands so that everything they start can be killed:
 //! shared by bash and the worktree setup script, which wait for their
 //! command (`run_to_exit`, keeping the `Ends` of what it printed), and
-//! monitor, which leaves its command running.
+//! monitor, which leaves its command running. What a command put in the
+//! background outlives it only when it succeeded (`end_group`).
 
 use std::{
     collections::VecDeque,
@@ -26,6 +27,13 @@ pub(crate) const MIN_TIMEOUT_MS: u64 = 1_000;
 /// How long to keep reading after the command exits, for output still in
 /// its pipes.
 pub(crate) const DRAIN: Duration = Duration::from_millis(100);
+
+/// How long what a failed command left running has to end on `SIGTERM`
+/// before it is killed.
+const TERM_GRACE: Duration = Duration::from_secs(3);
+
+/// How often `end_group` looks whether the group has ended.
+const TERM_POLL: Duration = Duration::from_millis(20);
 
 /// `bash -c script` in `cwd`, with no stdin, in its own process group so a
 /// timeout or a stop can kill everything the script started, not just bash.
@@ -58,8 +66,8 @@ pub(crate) fn shell(script: &str, cwd: &Path, session: &str) -> Command {
 /// that ends any way but by its command exiting. `kill_on_drop` alone
 /// reaches only bash, not what it started. `run_to_exit` and monitor
 /// disarm it (set it to `None`) once the command has exited and been
-/// reaped, so processes it put in the background live on, and so the kill
-/// never names a pid that could have been reused.
+/// reaped, so processes a command that succeeded put in the background
+/// live on; after a failure, only once `end_group` is done with them.
 pub(crate) struct KillGroupOnDrop(pub(crate) Option<u32>);
 
 impl Drop for KillGroupOnDrop {
@@ -77,15 +85,43 @@ pub(crate) fn kill_group(child: &Child) {
 }
 
 fn kill_pid_group(pid: u32) {
+    signal_group(pid, libc::SIGKILL);
+}
+
+/// Sends `signal` to the group led by our child `pid` (`0` only asks
+/// whether it still has members); `false` when it has none.
+///
+/// The group id is the pid of our own child. While the child is unreaped
+/// that pid is ours. Once it is reaped, the kernel still keeps the number
+/// from any new process for as long as the group has members, so a signal
+/// can only reach what the command left behind; once the group is empty
+/// the signal finds nobody and the caller stops.
+fn signal_group(pid: u32, signal: libc::c_int) -> bool {
     let Ok(pgid) = libc::pid_t::try_from(pid) else {
-        return;
+        return false;
     };
-    // SAFETY: kill has no memory-safety preconditions. The group id is the
-    // pid of our own child, and both callers only pass it while the child
-    // is unreaped (`Child::id` is `None` once it has been waited for, and
-    // the guard is disarmed then), so it cannot have been reused.
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
+    // SAFETY: kill has no memory-safety preconditions; which processes the
+    // group id can reach is argued above.
+    unsafe { libc::kill(-pgid, signal) == 0 }
+}
+
+/// Ends what a command that failed left running in its group, which bash
+/// and monitor reaped as `pid`: `SIGTERM`, then `SIGKILL` to whatever is
+/// still there `TERM_GRACE` later. A failed build or test run must not
+/// leave a server or a watcher it started holding a port or a lock; what
+/// a command that succeeded put in the background is meant to stay.
+pub(crate) async fn end_group(pid: u32) {
+    if !signal_group(pid, libc::SIGTERM) {
+        return;
+    }
+    let ended = tokio::time::timeout(TERM_GRACE, async {
+        while signal_group(pid, 0) {
+            tokio::time::sleep(TERM_POLL).await;
+        }
+    })
+    .await;
+    if ended.is_err() {
+        signal_group(pid, libc::SIGKILL);
     }
 }
 
@@ -257,18 +293,23 @@ impl Receiver for Ends {
 pub(crate) enum Outcome {
     Exited(ExitStatus),
     TimedOut,
+    /// Its `stop` resolved first: you stopped the turn.
+    Stopped,
     /// Reading its output or waiting for it failed.
     Failed(io::Error),
 }
 
 /// Hands the command's output to `receiver` until bash itself exits, rather
 /// than until stdout closes, which processes it put in the background can
-/// delay forever; within `timeout` when there is one. Anything but `Exited`
-/// kills the command's whole group, and so does dropping the future.
+/// delay forever; within `timeout` when there is one, and until `stop`
+/// resolves. Anything but `Exited` kills the command's whole group, and so
+/// does dropping the future; an exit that failed ends what is left in it
+/// (`end_group`).
 pub(crate) async fn run_to_exit(
     child: &mut Child,
     stdout: &mut (impl AsyncRead + Unpin),
     timeout: Option<Duration>,
+    stop: impl Future<Output = ()>,
     receiver: &mut impl Receiver,
 ) -> Outcome {
     let mut abandoned = KillGroupOnDrop(child.id());
@@ -285,21 +326,35 @@ pub(crate) async fn run_to_exit(
             }
         }
     };
-    let ran = match timeout {
-        Some(timeout) => tokio::time::timeout(timeout, exit).await.ok(),
-        None => Some(exit.await),
+    let ran = async {
+        match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, exit).await.ok(),
+            None => Some(exit.await),
+        }
     };
-    let outcome = match ran {
-        Some(Ok(status)) => Outcome::Exited(status),
-        Some(Err(e)) => Outcome::Failed(e),
-        None => Outcome::TimedOut,
+    let outcome = tokio::select! {
+        biased;
+        () = stop => Outcome::Stopped,
+        ran = ran => match ran {
+            Some(Ok(status)) => Outcome::Exited(status),
+            Some(Err(e)) => Outcome::Failed(e),
+            None => Outcome::TimedOut,
+        },
     };
-    // Disarmed only once bash has been reaped: then whatever it left in the
-    // background is meant to live on, and its pid may be reused. Any other
-    // way out leaves the group running, so it is killed here, while bash is
-    // still unreaped and the group id still ours.
-    if !matches!(outcome, Outcome::Exited(_)) {
-        kill_group(child);
+    match &outcome {
+        // Reaped: what a command that succeeded put in the background is
+        // meant to live on.
+        Outcome::Exited(status) if status.success() => {}
+        // Armed until it is done, so a call dropped meanwhile still kills
+        // what is left.
+        Outcome::Exited(_) => {
+            if let Some(pid) = abandoned.0 {
+                end_group(pid).await;
+            }
+        }
+        // Still running: killed here, while bash is unreaped and the group
+        // id surely ours.
+        _ => kill_group(child),
     }
     abandoned.0 = None;
     // Processes the command put in the background may hold the pipe open
@@ -468,11 +523,46 @@ pub(crate) mod tests {
         };
 
         let mut ends = Ends::new(100);
-        let outcome = run_to_exit(&mut child, &mut stdout, Some(DEADLINE), &mut ends).await;
+        let outcome = run_to_exit(
+            &mut child,
+            &mut stdout,
+            Some(DEADLINE),
+            std::future::pending(),
+            &mut ends,
+        )
+        .await;
 
         assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
         let pid = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
         assert_process_gone(&pid).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_ignores_sigterm_is_killed_after_the_grace() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = shell(
+            "trap '' TERM; sleep 60 & echo $! > pid; echo ready; wait",
+            dir.path(),
+            "",
+        )
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+        let mut stdout = child.stdout.take().expect("piped");
+        let mut ready = [0; 6];
+        stdout.read_exact(&mut ready).await.expect("ready");
+        let pid = child.id().expect("running");
+
+        let started = tokio::time::Instant::now();
+        end_group(pid).await;
+
+        assert!(started.elapsed() >= TERM_GRACE, "SIGTERM was ignored");
+        let status = child.wait().await.expect("reaped");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let sleep = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
+        assert_process_gone(&sleep).await;
     }
 
     #[tokio::test]

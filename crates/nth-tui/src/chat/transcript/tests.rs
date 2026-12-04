@@ -167,6 +167,7 @@ fn a_retry_row_sits_between_the_partial_and_the_retried_answer() {
     t.apply(&Event::Retry {
         attempt: 1,
         delay: Duration::from_secs(2),
+        unreachable: None,
     });
     t.apply(&Event::TextDelta("full answer".into()));
 
@@ -179,6 +180,7 @@ fn a_retry_row_sits_between_the_partial_and_the_retried_answer() {
             &Entry::Retry {
                 attempt: 1,
                 delay: Duration::from_secs(2),
+                unreachable: None,
             },
             &Entry::Answer("full answer".into()),
         ],

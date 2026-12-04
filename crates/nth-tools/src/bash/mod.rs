@@ -3,7 +3,7 @@ mod rtk;
 use std::{process::Stdio, time::Duration};
 
 use futures::{FutureExt, future::BoxFuture};
-use nth_protocol::{OutputSink, Tool, ToolContext, ToolResult, ToolSpec};
+use nth_protocol::{INTERRUPTED, OutputSink, Tool, ToolContext, ToolResult, ToolSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -216,7 +216,12 @@ impl Tool for Bash {
             // while the model is shown its ends.
             let mut shown = Shown::new(&ctx.output, max_chars);
             let timeout = (!self.untimed).then(|| Duration::from_millis(limit.ms));
-            let outcome = process::run_to_exit(&mut child, &mut stdout, timeout, &mut shown).await;
+            // Heeding the cancel lets the session loop wait for this call
+            // to answer with what the command printed before you stopped
+            // it, rather than drop it with nothing.
+            let stop = ctx.cancel.requested();
+            let outcome =
+                process::run_to_exit(&mut child, &mut stdout, timeout, stop, &mut shown).await;
             let Shown {
                 mut streamed,
                 mut kept,
@@ -243,6 +248,10 @@ impl Tool for Bash {
                     out.push_str(&format!("\n\ncommand killed: {e}"));
                     return Err(out);
                 }
+                // The reason first: a failure's first line is what the
+                // front-ends show for it.
+                Outcome::Stopped if out.is_empty() => return Err(INTERRUPTED.to_string()),
+                Outcome::Stopped => return Err(format!("{INTERRUPTED}\n\n{out}")),
             };
             let failed = match status.code() {
                 Some(0) => None,
@@ -475,8 +484,14 @@ mod tests {
             kept: Ends::new(1_000),
             peak: 0,
         };
-        let outcome =
-            process::run_to_exit(&mut child, &mut stdout, Some(DEADLINE), &mut peak).await;
+        let outcome = process::run_to_exit(
+            &mut child,
+            &mut stdout,
+            Some(DEADLINE),
+            std::future::pending(),
+            &mut peak,
+        )
+        .await;
         let Peak { mut kept, peak } = peak;
         assert!(
             matches!(&outcome, Outcome::Exited(status) if status.success()),
@@ -740,13 +755,58 @@ mod tests {
 
     #[tokio::test]
     async fn background_process_does_not_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = ToolContext::new(dir.path().to_path_buf());
         let started = std::time::Instant::now();
-        let out = bash(
-            json!({ "command": "sleep 30 & echo hi", "timeout_ms": 10_000, "description": "t" }),
-        )
-        .await;
+        let out = Bash::default()
+            .call(
+                json!({ "command": "sleep 30 & echo $! > pid; echo hi", "timeout_ms": 10_000, "description": "t" }),
+                &ctx,
+            )
+            .await;
+        let pid = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
+        // It outlives the call, but not the test.
+        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
         assert_eq!(out, Ok("hi\n".to_string()));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_failed_command_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = ToolContext::new(dir.path().to_path_buf());
+        let out = Bash::default()
+            .call(
+                json!({ "command": "sh -c 'sleep 60 & echo $! > pid; exit 1'", "description": "t" }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(out, Ok("(exit code 1)".to_string()));
+        let pid = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
+        assert_process_gone(&pid).await;
+    }
+
+    #[tokio::test]
+    async fn a_successful_command_leaves_its_background_running() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = ToolContext::new(dir.path().to_path_buf());
+        let out = Bash::default()
+            .call(
+                json!({ "command": "sh -c 'sleep 60 & echo $! > pid; exit 0'", "description": "t" }),
+                &ctx,
+            )
+            .await;
+        assert_eq!(out, Ok("(no output)".to_string()));
+        let pid = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
+        let pid = pid.trim();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .expect("run kill")
+            .success();
+        // Ours to clean up either way, so no sleep outlives the test.
+        let _ = std::process::Command::new("kill").arg(pid).status();
+        assert!(alive, "the background sleep {pid} died with the command");
     }
 
     #[tokio::test]
@@ -762,6 +822,71 @@ mod tests {
         assert!(out.is_err());
         let pid = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
         assert_process_gone(&pid).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_answers_with_what_the_command_printed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let token = tokio_util::sync::CancellationToken::new();
+        let ctx = ToolContext {
+            output: OutputSink::new(tx, "1".into()),
+            cancel: nth_protocol::Cancel::new(token.clone()),
+            ..ToolContext::new(dir.path().to_path_buf())
+        };
+        let bash = Bash::new(BashConfig {
+            rtk: false,
+            ..BashConfig::default()
+        });
+        let call = bash.call(
+            json!({ "command": "sleep 30 & echo $! > pid; echo one; echo two; wait", "description": "t" }),
+            &ctx,
+        );
+        tokio::pin!(call);
+        let streamed = async {
+            let mut streamed = String::new();
+            while !streamed.ends_with("two\n") {
+                streamed.push_str(&next_text(&mut rx).await);
+            }
+            streamed
+        };
+        tokio::select! {
+            text = streamed => assert_eq!(text, "one\ntwo\n"),
+            result = &mut call => panic!("exited before cancellation: {result:?}"),
+        }
+        assert!(ctx.cancel.heeded(), "the loop would wait for it");
+
+        token.cancel();
+        let out = tokio::time::timeout(DEADLINE, call)
+            .await
+            .expect("settles itself");
+
+        assert_eq!(out, Err(format!("{INTERRUPTED}\n\none\ntwo\n")));
+        let pid = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
+        assert_process_gone(&pid).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_that_printed_nothing_is_interrupted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = tokio_util::sync::CancellationToken::new();
+        let ctx = ToolContext {
+            cancel: nth_protocol::Cancel::new(token.clone()),
+            ..ToolContext::new(dir.path().to_path_buf())
+        };
+        let bash = Bash::new(BashConfig {
+            rtk: false,
+            ..BashConfig::default()
+        });
+        let call = bash.call(json!({ "command": "sleep 30", "description": "t" }), &ctx);
+        tokio::pin!(call);
+        tokio::select! {
+            () = async { while !ctx.cancel.heeded() { tokio::time::sleep(Duration::from_millis(10)).await } } => {}
+            result = &mut call => panic!("exited before cancellation: {result:?}"),
+        }
+        token.cancel();
+        let out = tokio::time::timeout(DEADLINE, call).await.expect("settles");
+        assert_eq!(out, Err(INTERRUPTED.to_string()));
     }
 
     #[tokio::test]

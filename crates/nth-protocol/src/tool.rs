@@ -8,10 +8,11 @@ use std::{
 use futures::future::BoxFuture;
 use nth_context::{Agent, Context, instructions::Watch};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Asker, Attachments, Compaction, Event, Message, ModelSettings, Monitors, Screen, Workdir,
-    Writable,
+    Asker, Attachments, Cancel, Compaction, Event, Message, ModelSettings, Monitors, Screen,
+    Workdir, Writable,
 };
 
 #[derive(Debug, Clone)]
@@ -81,6 +82,9 @@ pub struct ToolContext {
     /// How long a call may run before the session loop stops it, for a
     /// tool not in `tool_names::UNTIMED`; `None` lets every call run.
     pub tool_timeout: Option<Duration>,
+    /// The turn's cancellation as this call sees it, for a tool that
+    /// answers for itself when you stop the turn; each call has its own.
+    pub cancel: Cancel,
 }
 
 pub type LoadedInstructions = Arc<Mutex<BTreeSet<PathBuf>>>;
@@ -112,18 +116,26 @@ impl ToolContext {
             takes_images: true,
             images: None,
             tool_timeout: None,
+            cancel: Cancel::default(),
         }
     }
 
     /// The context one call of a turn runs in: where an earlier step moved
-    /// the session, with its questions and `output` tagged for `call_id`
-    /// and attachments of its own; the rest is shared with the turn.
-    pub fn for_call(&self, call_id: String, output: OutputSink) -> Self {
+    /// the session, with its questions and `output` tagged for `call_id`,
+    /// attachments of its own and its own view of `cancel`, the turn's
+    /// cancellation; the rest is shared with the turn.
+    pub fn for_call(
+        &self,
+        call_id: String,
+        output: OutputSink,
+        cancel: &CancellationToken,
+    ) -> Self {
         Self {
             cwd: self.workdir.moved_to().unwrap_or_else(|| self.cwd.clone()),
             asker: self.asker.for_call(call_id),
             output,
             attachments: Attachments::default(),
+            cancel: Cancel::new(cancel.clone()),
             ..self.clone()
         }
     }
@@ -289,8 +301,9 @@ mod tests {
         turn.workdir
             .enter(Path::new("/repo"), "/repo/.nth/worktrees/x".into());
 
-        let one = turn.for_call("1".into(), OutputSink::default());
-        let two = turn.for_call("2".into(), OutputSink::default());
+        let cancel = CancellationToken::new();
+        let one = turn.for_call("1".into(), OutputSink::default(), &cancel);
+        let two = turn.for_call("2".into(), OutputSink::default(), &cancel);
         one.attachments.add(image("a"));
 
         // Taken from the others first: were the vec shared, taking from
@@ -333,5 +346,12 @@ mod tests {
         assert!(!one.takes_images);
         assert_eq!(one.images, turn.images);
         assert_eq!(one.tool_timeout, turn.tool_timeout);
+
+        // The turn's cancellation, heeded per call.
+        let mut heard = std::pin::pin!(one.cancel.requested());
+        assert!(futures::FutureExt::now_or_never(heard.as_mut()).is_none());
+        assert!(one.cancel.heeded() && !two.cancel.heeded());
+        cancel.cancel();
+        assert!(futures::FutureExt::now_or_never(heard).is_some());
     }
 }

@@ -42,6 +42,8 @@ pub enum Entry {
     Retry {
         attempt: u32,
         delay: Duration,
+        /// The host it cannot reach, when that is why.
+        unreachable: Option<String>,
     },
     Tool {
         call: ToolCall,
@@ -342,11 +344,16 @@ impl Transcript {
             }
             // The tool's own row says where it went.
             Event::Usage(_) | Event::Spend(_) | Event::Moved(_) => {}
-            Event::Retry { attempt, delay } => {
+            Event::Retry {
+                attempt,
+                delay,
+                unreachable,
+            } => {
                 self.close_reasoning();
                 self.push(Entry::Retry {
                     attempt: *attempt,
                     delay: *delay,
+                    unreachable: unreachable.clone(),
                 });
             }
             Event::Notice(text) => {

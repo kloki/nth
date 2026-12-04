@@ -1,6 +1,7 @@
 //! Types every nth crate shares: messages, events and the traits that let a
 //! provider or tool be swapped without touching the session loop.
 
+mod cancel;
 mod compaction;
 mod context_preview;
 mod event;
@@ -17,6 +18,7 @@ mod wakeup;
 mod workdir;
 mod writable;
 
+pub use cancel::Cancel;
 pub use compaction::Compaction;
 pub use context_preview::{
     Budget, ContextPreview, Entry, Phase, Preview, Snapshot as ContextSnapshot, ToolDefinition,

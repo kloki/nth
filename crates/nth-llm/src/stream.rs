@@ -225,6 +225,16 @@ fn retry(error: &Error) -> Option<Retry> {
     }
 }
 
+/// The host `error`, as the session holds it, says this machine cannot
+/// reach: a request, or the sign-in before it, whose host name did not
+/// resolve or to which there is no route.
+pub(crate) fn unreachable_boxed(error: &BoxError) -> Option<String> {
+    match error.downcast_ref::<Error>()? {
+        Error::Http(e) | Error::Auth(nth_auth::Error::Http(e)) => http::unreachable(e),
+        _ => None,
+    }
+}
+
 /// Whether a sign-in that failed may work if tried again: the token server
 /// could not be reached, was rate limited or failed (a 429 or a 5xx), so
 /// the turn survives a blip. Signing in again, a refusal or a token that
@@ -375,6 +385,22 @@ where
 mod tests {
     use super::*;
     use crate::testing::{retry, serve_silent, serve_status, serve_unfinished};
+
+    #[tokio::test]
+    async fn an_unresolved_host_is_unreachable_also_while_signing_in() {
+        let request: BoxError = Box::new(Error::Http(http::tests::unresolved().await));
+        let sign_in: BoxError = Box::new(Error::Auth(nth_auth::Error::Http(
+            http::tests::unresolved().await,
+        )));
+        for error in [request, sign_in] {
+            assert!(retry_boxed(&error).is_some(), "{error}");
+            assert_eq!(
+                unreachable_boxed(&error).as_deref(),
+                Some("api.example.com")
+            );
+        }
+        assert_eq!(unreachable_boxed(&boxed(Error::Stalled)), None);
+    }
 
     /// A protocol with no events of its own, for what every protocol
     /// shares: how a refused request and a failed stream are classified.
