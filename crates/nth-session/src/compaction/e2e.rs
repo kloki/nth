@@ -7,16 +7,17 @@ use std::sync::Arc;
 use futures::{FutureExt, future::BoxFuture};
 use nth_context::{Context, Paths};
 use nth_protocol::{
-    AssistantMessage, Llm, Message, Provider, StreamEvent, Tool, ToolContext, Usage,
+    AssistantMessage, Llm, Message, MonitorEnd, MonitorEvent, Monitors, Provider, StreamEvent,
+    Tool, ToolContext, Usage,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Compaction, DEFAULT_MAX_STEPS, Error, FrontEnd, Session, Store,
+    Compaction, DEFAULT_MAX_STEPS, Error, FrontEnd, Session, Store, Subagents,
     agent_loop::tests::{Echo, Failure, Reply, Scripted, call},
     compaction,
-    subagent::child_session,
+    subagent::{Done, Job, State, child_session, tests::explore},
 };
 
 fn usage(input: u64, output: u64) -> Usage {
@@ -41,13 +42,24 @@ async fn prompt(
     provider: &dyn Provider,
     tools: &[Arc<dyn Tool>],
 ) -> Result<(), Error> {
+    prompt_on(session, text, provider, tools, &FrontEnd::default()).await
+}
+
+/// [`prompt`] through `front_end`.
+async fn prompt_on(
+    session: &mut Session,
+    text: &str,
+    provider: &dyn Provider,
+    tools: &[Arc<dyn Tool>],
+    front_end: &FrontEnd,
+) -> Result<(), Error> {
     let (tx, _rx) = mpsc::channel(64);
     session
         .prompt(
             text,
             provider,
             tools,
-            &FrontEnd::default(),
+            front_end,
             &tx,
             &CancellationToken::new(),
         )
@@ -56,15 +68,18 @@ async fn prompt(
 
 /// Runs one manual compaction on `session`.
 async fn compact(session: &mut Session, provider: &dyn Provider) -> Result<(), Error> {
+    compact_on(session, provider, &FrontEnd::default()).await
+}
+
+/// [`compact`] through `front_end`.
+async fn compact_on(
+    session: &mut Session,
+    provider: &dyn Provider,
+    front_end: &FrontEnd,
+) -> Result<(), Error> {
     let (tx, _rx) = mpsc::channel(64);
     session
-        .compact(
-            provider,
-            &[],
-            &FrontEnd::default(),
-            &tx,
-            &CancellationToken::new(),
-        )
+        .compact(provider, &[], front_end, &tx, &CancellationToken::new())
         .await
 }
 
@@ -80,9 +95,13 @@ fn opening(messages: &[Message]) -> Message {
         .iter()
         .rev()
         .find_map(|message| match message {
-            Message::Compaction { summary, recent } => {
-                Some(Message::User(compaction::checkpoint(summary, recent)))
-            }
+            Message::Compaction {
+                summary,
+                recent,
+                background,
+            } => Some(Message::User(compaction::checkpoint(
+                summary, background, recent,
+            ))),
             _ => None,
         })
         .expect("a compaction")
@@ -145,7 +164,7 @@ async fn usage_at_the_window_compacts_and_the_next_request_starts_at_the_checkpo
         sent[2],
         [
             system.clone(),
-            Message::User(compaction::checkpoint("the summary", recent)),
+            Message::User(compaction::checkpoint("the summary", "", recent)),
         ],
         "the request starts at the checkpoint, which keeps the turn as text"
     );
@@ -164,6 +183,7 @@ async fn usage_at_the_window_compacts_and_the_next_request_starts_at_the_checkpo
             Message::Compaction {
                 summary: "the summary".into(),
                 recent: recent.into(),
+                background: String::new(),
             },
             assistant("done"),
         ],
@@ -226,6 +246,7 @@ async fn an_overflowing_request_compacts_and_goes_on_from_the_checkpoint() {
             system.clone(),
             Message::User(compaction::checkpoint(
                 "the summary",
+                "",
                 "[User]: the failed prompt"
             )),
         ],
@@ -241,6 +262,7 @@ async fn an_overflowing_request_compacts_and_goes_on_from_the_checkpoint() {
             Message::Compaction {
                 summary: "the summary".into(),
                 recent: "[User]: the failed prompt".into(),
+                background: String::new(),
             },
             assistant("done"),
         ]
@@ -271,7 +293,7 @@ async fn a_fresh_session_that_overflows_recovers_through_a_summary_of_the_prompt
         sent[2],
         [
             system,
-            Message::User(compaction::checkpoint("the summary", ""))
+            Message::User(compaction::checkpoint("the summary", "", ""))
         ],
         "nothing is kept beside the summary, and the request ends on a user message"
     );
@@ -280,6 +302,7 @@ async fn a_fresh_session_that_overflows_recovers_through_a_summary_of_the_prompt
         Message::Compaction {
             summary: "the summary".into(),
             recent: String::new(),
+            background: String::new(),
         },
         "the marker still lands"
     );
@@ -308,6 +331,7 @@ async fn a_compacted_session_resumes_at_its_marker_with_the_limits_and_usage_kep
         Message::Compaction {
             summary: "a summary".into(),
             recent: "[User]: recent\n\n[Assistant]: recent answer".into(),
+            background: String::new(),
         }
     );
     assert_eq!(
@@ -446,7 +470,10 @@ async fn a_split_turn_keeps_its_tail_in_budget_and_no_call_apart_from_its_result
         10,
         "every original message plus the marker"
     );
-    let Some(Message::Compaction { summary, recent }) = session.messages.last() else {
+    let Some(Message::Compaction {
+        summary, recent, ..
+    }) = session.messages.last()
+    else {
         panic!("the marker is last: {:?}", session.messages);
     };
     assert_eq!(summary, "split summary");
@@ -600,6 +627,7 @@ async fn a_second_compaction_folds_in_the_first_and_reads_nothing_before_it() {
         Some(&Message::Compaction {
             summary: "second summary".into(),
             recent: "[Assistant]: ok".into(),
+            background: String::new(),
         }),
         "the new marker is appended"
     );
@@ -909,6 +937,7 @@ async fn two_auto_compactions_in_a_turn_start_at_the_newest_summary() {
             system,
             Message::User(compaction::checkpoint(
                 "second summary",
+                "",
                 "[Assistant tool call]: echo {\"say\":\"two\"}\n\n[Tool result]: two"
             )),
         ],
@@ -954,7 +983,7 @@ async fn a_resumed_session_over_the_window_compacts_before_its_first_request() {
         sent[1][..2],
         [
             system,
-            Message::User(compaction::checkpoint("the summary", "[User]: next")),
+            Message::User(compaction::checkpoint("the summary", "", "[User]: next")),
         ],
         "the first request already starts at the checkpoint"
     );
@@ -1104,5 +1133,141 @@ async fn a_configured_reserved_buffer_sizes_the_trigger() {
         sent[3][1..],
         [opening(&session.messages)],
         "the request after the compaction starts at the checkpoint"
+    );
+}
+
+/// The checkpoint text the request `sent` opens with, after the system
+/// prompt.
+fn checkpoint_in(sent: &[Message]) -> &str {
+    match sent.get(1) {
+        Some(Message::User(text)) if text.starts_with("<conversation-checkpoint>") => text,
+        other => panic!("a checkpoint after the system prompt: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_checkpoint_keeps_the_ids_of_the_subagents_and_monitors_still_going() {
+    let (subagent_tx, _subagent_rx) = mpsc::channel(64);
+    let subagents = Subagents::new(subagent_tx);
+    let (monitor_tx, _monitor_rx) = mpsc::channel(64);
+    let monitors = Monitors::new(monitor_tx, "/logs".into());
+    let front_end = FrontEnd {
+        subagents: subagents.clone(),
+        monitors: monitors.clone(),
+        ..FrontEnd::default()
+    };
+    let child = Session::new("glm-5.3", "/repo".into()).as_subagent(None);
+    let hangs = Arc::new(Scripted::script(vec![Reply::Hangs(Vec::new())]));
+    let id = subagents.spawn(
+        subagents.reserve(),
+        &explore(),
+        "find the tabs",
+        child,
+        hangs,
+        Vec::new(),
+    );
+    let stop = CancellationToken::new();
+    let job = Job {
+        text: "look".into(),
+        cancel: stop.clone(),
+        done: Done::Nothing,
+        timeout: None,
+        stall: None,
+    };
+    assert!(subagents.prompt(id, job));
+    let mut status = subagents.status(id).expect("spawned");
+    status
+        .wait_for(|status| status.state == Some(State::Running))
+        .await
+        .expect("the actor runs");
+    let watch = monitors
+        .register("ci", "gh run watch", None)
+        .await
+        .expect("a front-end hears it");
+
+    let mut session = Session::new("glm-5.3", "/repo".into());
+    session.set_limits(Some(10_000), Some(2_000));
+    session.env.compaction.preserve = 100;
+    session.messages.extend([
+        Message::User("old question".into()),
+        assistant(&"x".repeat(400)),
+    ]);
+    let provider = Scripted::new(vec![
+        vec![
+            StreamEvent::ToolCall(call("1", "echo", r#"{"say":"hi"}"#)),
+            StreamEvent::Usage(usage(7_900, 100)),
+        ],
+        vec![StreamEvent::TextDelta("the summary".into())],
+        vec![StreamEvent::TextDelta("done".into())],
+        vec![StreamEvent::TextDelta("ok".into())],
+        vec![StreamEvent::TextDelta("second summary".into())],
+        vec![StreamEvent::TextDelta("ok again".into())],
+    ]);
+    let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(Echo)];
+
+    prompt_on(&mut session, "go", &provider, &tools, &front_end)
+        .await
+        .expect("turn completes");
+
+    let sent = requests(&provider);
+    assert_eq!(sent.len(), 3, "the step, the summary, then the step after");
+    let first = checkpoint_in(&sent[2]);
+    let subagent = format!("- {id} explore (explore, running): find the tabs");
+    let monitor = format!("- {} (/logs/{}.log): ci", watch.id, watch.id);
+    assert!(
+        first.contains(&format!("<subagents>\n{subagent}\n</subagents>")),
+        "the running subagent's task_id outlives the summary: {first}"
+    );
+    assert!(
+        first.contains(&format!("<monitors>\n{monitor}\n</monitors>")),
+        "and the running monitor's id: {first}"
+    );
+    assert_eq!(
+        sent[2][1],
+        opening(&session.messages),
+        "the request reads the block stored on the marker"
+    );
+
+    stop.cancel();
+    status
+        .wait_for(|status| status.state == Some(State::Interrupted))
+        .await
+        .expect("the actor runs");
+    let ended = MonitorEvent::Ended {
+        id: watch.id,
+        end: MonitorEnd::Exited(Some(0)),
+        events: 0,
+    };
+    assert!(monitors.event(ended).await);
+    prompt_on(&mut session, "next", &provider, &[], &front_end)
+        .await
+        .expect("turn completes");
+    compact_on(&mut session, &provider, &front_end)
+        .await
+        .expect("compacts again");
+    prompt_on(&mut session, "again", &provider, &[], &front_end)
+        .await
+        .expect("turn completes");
+
+    let sent = requests(&provider);
+    let second = checkpoint_in(&sent[5]);
+    assert!(second.contains("second summary"), "{second}");
+    assert!(
+        second.contains(&format!(
+            "<subagents>\n- {id} explore (explore, idle): find the tabs\n</subagents>"
+        )),
+        "a subagent that finished is still listed, as idle: {second}"
+    );
+    assert!(
+        !second.contains("<monitors>"),
+        "a monitor that ended is not: {second}"
+    );
+    let stored = session.messages.iter().find_map(|message| match message {
+        Message::Compaction { background, .. } => Some(background.as_str()),
+        _ => None,
+    });
+    assert!(
+        stored.is_some_and(|background| background.contains(&subagent)),
+        "the first marker keeps what it was written with: {stored:?}"
     );
 }

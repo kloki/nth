@@ -434,6 +434,7 @@ fn replay_shows_a_compaction_as_a_divider() {
         Message::Compaction {
             summary: "Objective: ship".into(),
             recent: "[Assistant]: done".into(),
+            background: String::new(),
         },
         Message::User("next".into()),
     ];
@@ -468,6 +469,7 @@ async fn replaying_a_saved_compacted_session_shows_the_divider_in_place() {
         // The model may open with blanks and answer in markdown.
         summary: "\n\n## Findings\n\n- one\n- two".into(),
         recent: String::new(),
+        background: String::new(),
     });
     session.messages.push(Message::User("next".into()));
     store.save(&session).await.expect("saves");

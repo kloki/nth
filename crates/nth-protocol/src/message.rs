@@ -33,6 +33,13 @@ pub enum Message {
         /// The newest messages it covers, kept verbatim as transcript
         /// lines (tool results cut) rather than summarized; may be empty.
         recent: String,
+        /// The background work still going when it was written, rendered
+        /// once then so every request after it carries the same prefix:
+        /// the subagents the session started and its running monitors,
+        /// whose ids the dropped tool calls held. Empty when there was
+        /// none, and in sessions saved before it was kept.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        background: String,
     },
 }
 
@@ -193,6 +200,31 @@ mod tests {
             name: "read".into(),
             arguments: arguments.into(),
         }
+    }
+
+    #[test]
+    fn a_compaction_saves_its_background_only_when_it_has_one() {
+        let saved = r#"{"compaction":{"summary":"s","recent":""}}"#;
+        let message: Message = serde_json::from_str(saved).expect("an older save reads");
+        assert_eq!(
+            message,
+            Message::Compaction {
+                summary: "s".into(),
+                recent: String::new(),
+                background: String::new(),
+            }
+        );
+        assert_eq!(serde_json::to_string(&message).expect("saves"), saved);
+        let listed = Message::Compaction {
+            summary: "s".into(),
+            recent: String::new(),
+            background: "<monitors>…</monitors>".into(),
+        };
+        let json = serde_json::to_string(&listed).expect("saves");
+        assert_eq!(
+            serde_json::from_str::<Message>(&json).expect("reads"),
+            listed
+        );
     }
 
     #[test]

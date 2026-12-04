@@ -802,6 +802,7 @@ pub(crate) mod tests {
             Message::Compaction {
                 summary: "so far".into(),
                 recent: "[User]: go".into(),
+                background: String::new(),
             },
         ]);
         session.env = TurnEnv {

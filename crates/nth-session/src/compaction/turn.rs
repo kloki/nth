@@ -51,19 +51,23 @@ impl Turn<'_> {
 
     /// Summarizes what came since the last compaction — its summary and
     /// kept text, then the messages after it — and appends a new one
-    /// holding the summary and the newest messages as text, tool results
-    /// cut. Nothing before the last compaction is read again, and the
-    /// request after it starts on a user message. `Ok(false)` when there was
-    /// nothing to summarize: a caller that must shrink the conversation
-    /// cannot, and one that only tried to keeps going.
+    /// holding the summary, the newest messages as text, tool results cut,
+    /// and the subagents and monitors still there, whose ids the summary
+    /// may have dropped. Nothing before the last compaction is read again,
+    /// and the request after it starts on a user message. `Ok(false)` when
+    /// there was nothing to summarize: a caller that must shrink the
+    /// conversation cannot, and one that only tried to keeps going.
     pub async fn compact(&mut self) -> Result<bool, Error> {
         let compaction = self.route.compaction;
         let usable = compaction.usable(self.route.context_window, self.route.max_output);
         let last = compaction::last_marker(self.messages).map(|at| (at, &self.messages[at]));
         let (since, previous, previous_recent) = match last {
-            Some((at, Message::Compaction { summary, recent })) => {
-                (at + 1, Some(summary.clone()), recent.clone())
-            }
+            Some((
+                at,
+                Message::Compaction {
+                    summary, recent, ..
+                },
+            )) => (at + 1, Some(summary.clone()), recent.clone()),
             _ => (0, None, String::new()),
         };
         let since = &self.messages[since..];
@@ -79,9 +83,14 @@ impl Turn<'_> {
             return Ok(false);
         }
         let summary = self.summarize(previous.as_deref(), &exchanges).await?;
+        // Read once the summary is written, which may have taken a while:
+        // what runs as the marker lands is what the next request goes on
+        // from.
+        let background = compaction::background::collect(self.subagents, &self.ctx.monitors);
         self.messages.push(Message::Compaction {
             summary: summary.clone(),
             recent: split.recent,
+            background,
         });
         emit(self.events, self.cancel, Event::Compacted { summary }).await;
         Ok(true)
@@ -285,6 +294,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages: &mut messages,
             spend: &mut spent,
             last_usage: &mut last_usage,
@@ -301,6 +311,7 @@ mod tests {
             Message::Compaction {
                 summary: "# Objective\nship it".into(),
                 recent: "[User]: second question\n\n[Assistant]: second answer".into(),
+                background: String::new(),
             },
             "the checkpoint is appended, keeping the newest turn as text"
         );
@@ -412,6 +423,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages,
             spend: &mut spend(),
             last_usage: &mut last_usage,
@@ -494,6 +506,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages: &mut messages,
             spend: &mut spent,
             last_usage: &mut last_usage,
@@ -536,6 +549,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages: &mut messages,
             spend: &mut spent,
             last_usage: &mut last_usage,
@@ -586,6 +600,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages: &mut messages,
             spend: &mut spent,
             last_usage: &mut last_usage,
@@ -671,6 +686,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages: &mut messages,
             spend: &mut spent,
             last_usage: &mut last_usage,
@@ -737,6 +753,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages: &mut messages,
             spend: &mut spent,
             last_usage: &mut last_usage,
@@ -787,6 +804,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages: &mut messages,
             spend: &mut spent,
             last_usage: &mut last_usage,
@@ -832,6 +850,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages: &mut messages,
             spend: &mut spent,
             last_usage: &mut last_usage,
@@ -882,6 +901,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages: &mut messages,
             spend: &mut spent,
             last_usage: &mut last_usage,
@@ -947,6 +967,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages: &mut messages,
             spend: &mut spent,
             last_usage: &mut last_usage,

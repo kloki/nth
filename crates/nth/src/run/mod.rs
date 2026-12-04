@@ -219,12 +219,16 @@ async fn work(
     });
     let turn = session
         // Nobody is there to answer or to show a panel to, so the question
-        // tool tells the model to decide for itself.
+        // tool tells the model to decide for itself. A compaction still
+        // lists the subagents it can continue.
         .prompt(
             prompt,
             provider,
             tools,
-            &FrontEnd::default(),
+            &FrontEnd {
+                subagents: subagents.clone(),
+                ..FrontEnd::default()
+            },
             &tx,
             &interrupt.cancel,
         )

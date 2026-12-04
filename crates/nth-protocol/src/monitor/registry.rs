@@ -37,6 +37,8 @@ struct State {
 
 #[derive(Debug)]
 struct Running {
+    description: String,
+    log: PathBuf,
     stop: CancellationToken,
     stopped_by: Option<StoppedBy>,
     stdin: Stdin,
@@ -55,6 +57,14 @@ enum Stdin {
     /// that later writes say why, which a write the model stopped waiting
     /// for would otherwise never tell it.
     Failed(String),
+}
+
+/// A monitor that runs, as a compaction lists it so the model keeps its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningMonitor {
+    pub id: MonitorId,
+    pub description: String,
+    pub log: PathBuf,
 }
 
 /// What a monitor's stdin is left with once the task writing it has gone
@@ -120,6 +130,8 @@ impl Monitors {
             state.running.insert(
                 id,
                 Running {
+                    description: description.to_string(),
+                    log: log.clone(),
                     stop: stop.clone(),
                     stopped_by: None,
                     stdin: stdin.map_or(Stdin::None, Stdin::Open),
@@ -256,6 +268,25 @@ impl Monitors {
             .map_or(0, |inner| inner.lock().running.len())
     }
 
+    /// The monitors that run, oldest first.
+    pub fn list(&self) -> Vec<RunningMonitor> {
+        let Some(inner) = &self.0 else {
+            return Vec::new();
+        };
+        let mut list: Vec<_> = inner
+            .lock()
+            .running
+            .iter()
+            .map(|(&id, running)| RunningMonitor {
+                id,
+                description: running.description.clone(),
+                log: running.log.clone(),
+            })
+            .collect();
+        list.sort_by_key(|monitor| monitor.id);
+        list
+    }
+
     /// Passes a monitor's output or end on to the front-end; an end also
     /// stops counting it as running. `false` once the front-end is gone,
     /// when the monitor should stop: nobody is left to hear from it.
@@ -334,6 +365,44 @@ mod tests {
             Some(MonitorEvent::Started { .. })
         ));
         assert_eq!(rx.recv().await, Some(ended));
+    }
+
+    #[tokio::test]
+    async fn list_names_the_running_monitors_oldest_first() {
+        let (monitors, _rx) = monitors();
+        assert!(Monitors::default().list().is_empty(), "none headless");
+        let first = monitors
+            .register("errors", "tail -f log", None)
+            .await
+            .unwrap();
+        let second = monitors.register("ci", "gh run watch", None).await.unwrap();
+        let third = monitors
+            .register("build", "cargo watch", None)
+            .await
+            .unwrap();
+        let ended = MonitorEvent::Ended {
+            id: second.id,
+            end: MonitorEnd::Exited(Some(0)),
+            events: 0,
+        };
+        monitors.event(ended).await;
+
+        assert_eq!(
+            monitors.list(),
+            [
+                RunningMonitor {
+                    id: first.id,
+                    description: "errors".into(),
+                    log: "/logs/1.log".into(),
+                },
+                RunningMonitor {
+                    id: third.id,
+                    description: "build".into(),
+                    log: "/logs/3.log".into(),
+                },
+            ],
+            "the one that ended is not running"
+        );
     }
 
     #[tokio::test]

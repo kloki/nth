@@ -31,8 +31,8 @@ pub use image::{
 pub use message::{AssistantMessage, Message, ToolCall};
 pub use mode::Mode;
 pub use monitor::{
-    InputRefused, MonitorEnd, MonitorEvent, MonitorId, Monitors, Registered, StdinWrite, StoppedBy,
-    Stream,
+    InputRefused, MonitorEnd, MonitorEvent, MonitorId, Monitors, Registered, RunningMonitor,
+    StdinWrite, StoppedBy, Stream,
 };
 pub use nth_context::agents::tool_names;
 pub use provider::{

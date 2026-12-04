@@ -705,6 +705,7 @@ mod tests {
         session.messages.push(Message::Compaction {
             summary: "looked".into(),
             recent: String::new(),
+            background: String::new(),
         });
         session
             .messages

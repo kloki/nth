@@ -264,6 +264,7 @@ mod tests {
             ctx: &ctx,
             inbox: &crate::Inbox::default(),
             receipts: None,
+            subagents: None,
             messages: &mut messages,
             spend: &mut spend(),
             last_usage: &mut last_usage,
