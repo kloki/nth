@@ -529,7 +529,9 @@ impl Subagents {
 
 impl std::fmt::Debug for Subagents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Subagents").field(&self.ids()).finish()
+        // Never the registry's lock: formatting a `FrontEnd` while it is
+        // held would wait on itself.
+        f.debug_struct("Subagents").finish_non_exhaustive()
     }
 }
 

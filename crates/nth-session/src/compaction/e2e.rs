@@ -1250,6 +1250,13 @@ async fn a_checkpoint_keeps_the_ids_of_the_subagents_and_monitors_still_going() 
         .expect("turn completes");
 
     let sent = requests(&provider);
+    let [Message::User(second_prompt)] = &sent[4][..] else {
+        panic!("one user message: {:?}", sent[4]);
+    };
+    assert!(
+        !second_prompt.contains("<subagents>") && !second_prompt.contains("<monitors>"),
+        "the summary request never carries the old blocks: a new one replaces them: {second_prompt}"
+    );
     let second = checkpoint_in(&sent[5]);
     assert!(second.contains("second summary"), "{second}");
     assert!(
