@@ -56,9 +56,11 @@ impl Skill {
     }
 }
 
-/// Fills in `$1`, `$2`, … and `$ARGUMENTS`. The highest numbered
-/// placeholder takes the rest of the arguments, so `$1` alone takes them
-/// all. A body with no placeholder gets the arguments appended.
+/// Fills in `$1`, `$2`, … and `$ARGUMENTS` in one pass over the body, so
+/// a placeholder the user typed in the arguments goes in as written. The
+/// highest numbered placeholder takes the rest of the arguments, so `$1`
+/// alone takes them all. A body with no placeholder gets the arguments
+/// appended.
 fn arguments(body: &str, args: &str) -> String {
     let words = words(args);
     let highest = placeholders(body).max().unwrap_or(0);
@@ -73,6 +75,11 @@ fn arguments(body: &str, args: &str) -> String {
     while let Some(at) = rest.find('$') {
         out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
+        if let Some(after) = after.strip_prefix("ARGUMENTS") {
+            out.push_str(args);
+            rest = after;
+            continue;
+        }
         let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         match after[..digits].parse::<usize>() {
             Ok(n) if n > 0 => {
@@ -90,7 +97,7 @@ fn arguments(body: &str, args: &str) -> String {
         }
     }
     out.push_str(rest);
-    out.replace("$ARGUMENTS", args)
+    out
 }
 
 /// The numbers of the `$N` placeholders in `body`.
@@ -240,6 +247,18 @@ mod tests {
         assert_eq!(arguments("Review $ARGUMENTS now", "x y"), "Review x y now");
         assert_eq!(arguments("Review.", "x y"), "Review.\n\nARGUMENTS: x y");
         assert_eq!(arguments("Review.", ""), "Review.");
+    }
+
+    #[test]
+    fn placeholders_in_the_arguments_go_in_as_typed() {
+        assert_eq!(
+            arguments("Run $ARGUMENTS.", "a $ARGUMENTS b"),
+            "Run a $ARGUMENTS b."
+        );
+        assert_eq!(
+            arguments("Fix $1 then $ARGUMENTS.", "$ARGUMENTS $2"),
+            "Fix $ARGUMENTS $2 then $ARGUMENTS $2."
+        );
     }
 
     #[tokio::test]
