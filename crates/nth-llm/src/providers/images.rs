@@ -43,75 +43,88 @@ pub(super) fn prepare(messages: &[Message], takes_images: Option<bool>) -> Optio
 }
 
 /// Replaces the oldest images with the removal note. The cut is where
-/// replaying the images oldest first puts it: whenever those kept pass
-/// `TRIGGER_BYTES` or `MAX_IMAGES`, the oldest go down to `TARGET_BYTES`
-/// and `TARGET_IMAGES`. So a new image moves it only once those since the
-/// cut pass a bound again, by many at once, and the requests between start
-/// the same, which keeps the provider's prompt cache. A run of tool results
-/// is what the model asked to see in one step, so the replay never cuts
-/// into the run of the image that passed the bound: the latest run's
-/// images then go only when they alone are past either bound, the largest
-/// first, until they are within, and the next request replays to the same
-/// cut once that run is older.
+/// replaying the history oldest first puts it: whenever the images kept
+/// pass `TRIGGER_BYTES` or `MAX_IMAGES`, the oldest go down to
+/// `TARGET_BYTES` and `TARGET_IMAGES`. So a new image moves it only once
+/// those since the cut pass a bound again, by many at once, and the
+/// requests between start the same, which keeps the provider's prompt
+/// cache. A run of tool results is what the model asked to see in one
+/// step, so the replay never cuts into the run of the image that passed
+/// the bound while that run is the latest: a run too large alone loses its
+/// oldest at the reply that ends it, and the latest run, ended by none,
+/// loses its largest first, until it is within. Each prefix of the history
+/// thus replays to the same cut whatever follows it.
 fn bound(messages: &mut [Message]) {
-    // Each image's size, and where its run's images start.
-    let (mut sizes, mut runs) = (Vec::new(), Vec::new());
+    let mut sizes = Vec::new();
+    let mut kept = Kept::default();
+    // Where the images of the run under way start.
     let mut latest = 0;
     for message in messages.iter() {
         match message {
-            Message::Assistant(_) => latest = sizes.len(),
+            Message::Assistant(_) => {
+                if !kept.within() {
+                    kept.trim(&sizes, sizes.len());
+                }
+                latest = sizes.len();
+            }
             Message::ToolResult { images, .. } => {
-                sizes.extend(images.iter().map(size));
-                runs.resize(sizes.len(), latest);
+                for image in images {
+                    sizes.push(size(image));
+                    kept.bytes += size(image);
+                    kept.count += 1;
+                    if !kept.within() {
+                        kept.trim(&sizes, latest);
+                    }
+                }
             }
             _ => {}
         }
     }
-    let within = |bytes: usize, count: usize| bytes <= TRIGGER_BYTES && count <= MAX_IMAGES;
-    let past_target = |bytes: usize, count: usize| bytes > TARGET_BYTES || count > TARGET_IMAGES;
-    let (mut cut, mut bytes, mut count) = (0, 0, 0);
-    for (at, &size) in sizes.iter().enumerate() {
-        bytes += size;
-        count += 1;
-        if within(bytes, count) {
-            continue;
-        }
-        while past_target(bytes, count) && cut < runs[at] {
-            bytes -= sizes[cut];
-            count -= 1;
-            cut += 1;
-        }
-    }
-    // An older run too large alone, with no image since to move the cut
-    // past it: its oldest go, as no run after it holds images.
-    if !within(bytes, count) {
-        while past_target(bytes, count) && cut < latest {
-            bytes -= sizes[cut];
-            count -= 1;
-            cut += 1;
-        }
-    }
     let mut gone = vec![false; sizes.len() - latest];
-    if !within(bytes, count) {
+    if !kept.within() {
         let mut largest: Vec<(usize, usize)> =
             sizes[latest..].iter().copied().enumerate().collect();
         // Stable, so of two the same size the older goes first.
         largest.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
         for (at, size) in largest {
-            if within(bytes, count) {
+            if kept.within() {
                 break;
             }
             gone[at] = true;
-            bytes -= size;
-            count -= 1;
+            kept.bytes -= size;
+            kept.count -= 1;
         }
     }
+    let cut = kept.cut;
     let mut at = 0;
     replace(messages, |_| {
         at += 1;
         let at = at - 1;
-        (at < cut || at >= latest && gone[at - latest]).then(|| IMAGE_REMOVED.to_string())
+        (at < cut || (at >= latest && gone[at - latest])).then(|| IMAGE_REMOVED.to_string())
     });
+}
+
+/// The images the replay keeps: those from `cut` on, of `bytes` in all.
+#[derive(Default)]
+struct Kept {
+    cut: usize,
+    bytes: usize,
+    count: usize,
+}
+
+impl Kept {
+    fn within(&self) -> bool {
+        self.bytes <= TRIGGER_BYTES && self.count <= MAX_IMAGES
+    }
+
+    /// Drops the oldest down to the targets, never `floor` or past it.
+    fn trim(&mut self, sizes: &[usize], floor: usize) {
+        while (self.bytes > TARGET_BYTES || self.count > TARGET_IMAGES) && self.cut < floor {
+            self.bytes -= sizes[self.cut];
+            self.count -= 1;
+            self.cut += 1;
+        }
+    }
 }
 
 fn size(image: &Image) -> usize {
@@ -330,6 +343,37 @@ mod tests {
         history.extend([assistant(), result(vec![image("y", 3 * MIB)])]);
         let later = prepare(&history, Some(true)).expect("rewritten");
         assert_eq!(kept(&later), ["n4", "n5", "n6", "x", "y"]);
+    }
+
+    #[test]
+    fn an_older_run_trimmed_alone_keeps_its_cut_when_images_follow() {
+        let mut history = vec![
+            result(named("big", 10, 3 * MIB)),
+            assistant(),
+            Message::User("go on".into()),
+        ];
+        let before = prepare(&history, Some(true)).expect("rewritten");
+        assert_eq!(kept(&before), ["big5", "big6", "big7", "big8", "big9"]);
+        history.extend([assistant(), result(vec![image("x", 2 * MIB)])]);
+        let after = prepare(&history, Some(true)).expect("rewritten");
+        assert_eq!(after[..before.len()], before[..]);
+        assert_eq!(kept(&after), ["big5", "big6", "big7", "big8", "big9", "x"]);
+    }
+
+    #[test]
+    fn an_older_run_of_too_many_keeps_its_cut_when_images_follow() {
+        let mut history = vec![
+            result(named("t", 60, 1)),
+            assistant(),
+            Message::User("go on".into()),
+        ];
+        let before = prepare(&history, Some(true)).expect("rewritten");
+        assert_eq!(kept(&before).len(), TARGET_IMAGES);
+        assert_eq!(kept(&before)[0], "t20");
+        history.extend([assistant(), result(vec![image("x", 1)])]);
+        let after = prepare(&history, Some(true)).expect("rewritten");
+        assert_eq!(after[..before.len()], before[..]);
+        assert_eq!(kept(&after).len(), TARGET_IMAGES + 1);
     }
 
     #[test]
