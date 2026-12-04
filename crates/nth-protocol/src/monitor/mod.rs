@@ -8,7 +8,7 @@ mod registry;
 
 use std::{fmt, path::PathBuf};
 
-pub use registry::{InputRefused, Monitors};
+pub use registry::{InputRefused, Monitors, RunningMonitor};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 

@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::Session;
 use crate::{
-    Error, FrontEnd, Inbox, Route, Spend, Turn,
+    Error, FrontEnd, Inbox, Route, Spend, Subagents, Turn,
     agent_loop::emit,
     curios::Receipts,
     inbox::instructions_notice,
@@ -167,6 +167,7 @@ impl Session {
             spend: self.usage.open(spend),
             ctx: self.tool_context(front_end),
             inbox: front_end.inbox.clone(),
+            subagents: front_end.subagents.clone(),
             session_id: self.id.to_string(),
             parent_session_id: self.parent.map(|p| p.to_string()),
         }
@@ -200,6 +201,7 @@ impl Session {
             inbox: &held.inbox,
             receipts: (!self.subagent)
                 .then(|| Receipts::new(&held.session_id, &mut self.curio_receipts)),
+            subagents: (!self.subagent).then_some(&held.subagents),
             messages: &mut self.messages,
             spend: self.usage.spend_mut(held.spend),
             last_usage: &mut self.last_usage,
@@ -376,6 +378,7 @@ fn append(text: &mut String, part: &str) {
 struct Held {
     ctx: ToolContext,
     inbox: Inbox,
+    subagents: Subagents,
     /// Where the turn's spend is in the ledger.
     spend: usize,
     session_id: String,
@@ -1107,6 +1110,7 @@ mod tests {
             Some(&Message::Compaction {
                 summary: "the summary".into(),
                 recent: "[Assistant]: done".into(),
+                background: String::new(),
             })
         );
         assert_eq!(

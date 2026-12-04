@@ -378,6 +378,7 @@ impl App {
             monitors: self.monitors.clone(),
             wakeup: self.wakeup.clone(),
             inbox: self.inbox.clone(),
+            subagents: self.subagents.clone(),
             context_preview: self.context_tab.slot.clone(),
         }
     }

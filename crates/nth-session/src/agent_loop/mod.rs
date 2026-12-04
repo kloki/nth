@@ -31,7 +31,7 @@ pub(crate) use stream::{Retries, Stop};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Compaction, Inbox, Spend, curios::Receipts};
+use crate::{Compaction, Inbox, Spend, Subagents, curios::Receipts};
 
 /// Guards against a model that never stops calling tools.
 pub const DEFAULT_MAX_STEPS: usize = 100;
@@ -133,6 +133,10 @@ pub struct Turn<'a> {
     /// Where review feedback the turn hands over is recorded; `None` for a
     /// session that records none, as a subagent.
     pub receipts: Option<Receipts<'a>>,
+    /// The subagents the session started, which a compaction lists so the
+    /// model keeps their ids; `None` for a session that starts none, as a
+    /// subagent.
+    pub subagents: Option<&'a Subagents>,
     /// The history. Everything the model and tools produce is appended to it.
     pub messages: &'a mut Vec<Message>,
     /// What the requests used, counted as they report it, so a turn that

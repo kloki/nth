@@ -190,6 +190,7 @@ mod tests {
         session.messages.push(Message::Compaction {
             summary: "summary".into(),
             recent: "".into(),
+            background: String::new(),
         });
         session.messages.push(Message::User("keep me".into()));
         session.set_limits(Some(100), Some(10));
@@ -218,6 +219,28 @@ mod tests {
                 + preview.budget.images
         );
         assert_eq!(preview.tools[0].name, "echo");
+    }
+
+    #[test]
+    fn the_checkpoint_shows_the_background_work_its_marker_listed() {
+        let mut session = Session::new("model", ".".into());
+        let background = "<subagents>\n- 3 Atlas (explore, running): find the tabs\n</subagents>";
+        session.messages.push(Message::User("discard me".into()));
+        session.messages.push(Message::Compaction {
+            summary: "summary".into(),
+            recent: "".into(),
+            background: background.into(),
+        });
+        let preview = session.context_preview(&[], &Inbox::new());
+        let checkpoint = preview
+            .entries
+            .iter()
+            .find(|entry| entry.checkpoint)
+            .expect("a checkpoint");
+        let Message::User(text) = &checkpoint.message else {
+            panic!("the checkpoint is a user message: {:?}", checkpoint.message);
+        };
+        assert!(text.contains(background), "{text}");
     }
 
     /// A front-end that watches the turn's preview, and its receiver.

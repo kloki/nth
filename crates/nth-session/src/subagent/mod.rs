@@ -161,6 +161,19 @@ pub struct Status {
     pub queued: usize,
 }
 
+/// A subagent that still takes a prompt, as a compaction lists it so the
+/// model keeps its `task_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Listed {
+    pub id: SubagentId,
+    pub name: String,
+    pub agent: String,
+    pub description: String,
+    /// Whether an answer is still to come: its turn runs, a prompt waits
+    /// for it, or the first one has not been read yet.
+    pub running: bool,
+}
+
 /// A subagent's number, taken before it starts so what it is handed can
 /// name it: `work_todo` is bound to its item and the id the item file
 /// keeps. `Subagents::spawn` spends it; one never spent is a skipped
@@ -489,6 +502,37 @@ impl Subagents {
     pub fn ids(&self) -> Vec<SubagentId> {
         self.0.lock().children.keys().copied().collect()
     }
+
+    /// The subagents that still take a prompt, newest first: one whose
+    /// actor ended could only be refused.
+    pub(crate) fn listed(&self) -> Vec<Listed> {
+        let registry = self.0.lock();
+        registry
+            .children
+            .iter()
+            .rev()
+            .filter(|(_, child)| !child.commands.is_closed())
+            .map(|(&id, child)| {
+                let status = *child.status.borrow();
+                Listed {
+                    id,
+                    name: child.name.clone(),
+                    agent: child.agent.clone(),
+                    description: child.description.clone(),
+                    running: matches!(status.state, None | Some(State::Running))
+                        || status.queued > 0,
+                }
+            })
+            .collect()
+    }
+}
+
+impl std::fmt::Debug for Subagents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the registry's lock: formatting a `FrontEnd` while it is
+        // held would wait on itself.
+        f.debug_struct("Subagents").finish_non_exhaustive()
+    }
 }
 
 impl Inner {
@@ -525,7 +569,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::agent_loop::tests::{Reply, Scripted};
 
-    pub(super) fn explore() -> Agent {
+    pub(crate) fn explore() -> Agent {
         Context::discover(std::path::Path::new("/nowhere"), &Paths::default())
             .agents
             .get("explore")

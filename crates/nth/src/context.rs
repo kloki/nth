@@ -251,11 +251,21 @@ fn write_entry(out: &mut dyn Write, entry: &Entry) -> Result<()> {
                 )?;
             }
         }
-        Message::Compaction { summary, recent } => writeln!(
-            out,
-            "\nCheckpoint · ~{} tokens\n{summary}\n{recent}",
-            entry.estimated_tokens
-        )?,
+        Message::Compaction {
+            summary,
+            recent,
+            background,
+        } => {
+            writeln!(
+                out,
+                "\nCheckpoint · ~{} tokens\n{summary}",
+                entry.estimated_tokens
+            )?;
+            if !background.is_empty() {
+                writeln!(out, "{background}")?;
+            }
+            writeln!(out, "{recent}")?;
+        }
     }
     Ok(())
 }
