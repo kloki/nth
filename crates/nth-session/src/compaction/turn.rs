@@ -88,31 +88,39 @@ impl Turn<'_> {
     }
 
     /// The summary of `exchanges` folded into the `previous` summary. A
-    /// request the provider refuses as too long is sent again without its
-    /// oldest exchanges, aiming at a shrinking share of the refused size,
-    /// as opencode does; [`Error::TooBigToCompact`] once that runs out or
-    /// only the newest exchange is left.
+    /// request the provider refuses as too long is sent again shortened to
+    /// a shrinking share of the refused size, as opencode does: long
+    /// entries of the oldest exchanges first, and whole exchanges left out
+    /// only after that. [`Error::TooBigToCompact`] once that runs out or
+    /// even the shortest transcript does not fit.
     async fn summarize(
         &mut self,
         previous: Option<&str>,
-        exchanges: &[String],
+        exchanges: &[compaction::Exchange],
     ) -> Result<String, Error> {
-        let mut first = 0;
+        let mut prompt =
+            compaction::shorten(previous, exchanges, u64::MAX).ok_or(Error::TooBigToCompact)?;
         let mut refused = None;
         let mut steps = SHRINK_STEPS.iter();
         loop {
-            let prompt = compaction::summary_request(previous, &exchanges[first..], first);
             match self.request_summary(prompt.as_str()).await {
                 Err(Error::TooBigToCompact) => {}
                 other => return other,
             }
-            let Some(step) = steps.next() else {
-                return Err(Error::TooBigToCompact);
-            };
             let refused = *refused.get_or_insert(compaction::text_tokens(&prompt));
-            let target = (refused as f64 * step) as u64;
-            first = compaction::shrink(previous, exchanges, first, target)
-                .ok_or(Error::TooBigToCompact)?;
+            // A step whose shortening comes out no smaller than the request
+            // just refused would only be refused again.
+            prompt = loop {
+                let Some(step) = steps.next() else {
+                    return Err(Error::TooBigToCompact);
+                };
+                let target = (refused as f64 * step) as u64;
+                let shorter = compaction::shorten(previous, exchanges, target)
+                    .ok_or(Error::TooBigToCompact)?;
+                if shorter.len() < prompt.len() {
+                    break shorter;
+                }
+            };
         }
     }
 
@@ -541,10 +549,14 @@ mod tests {
         assert_eq!(sent.len(), 6);
     }
 
+    /// Whole exchanges are left out only once every exchange is down to
+    /// what the user wrote, and never the same request twice.
     #[tokio::test]
-    async fn a_refused_summary_request_is_sent_again_without_its_oldest_exchanges() {
-        // The summary request is refused once, then answered.
+    async fn a_refused_summary_request_drops_its_oldest_exchanges_last() {
+        // Refused whole and at the first two shortenings, then answered.
         let provider = Scripted::script(vec![
+            Reply::Refused(Failure::Overflow),
+            Reply::Refused(Failure::Overflow),
             Reply::Refused(Failure::Overflow),
             Reply::Events(vec![StreamEvent::TextDelta("the summary".into())]),
         ]);
@@ -582,17 +594,105 @@ mod tests {
         .expect("the smaller request lands the compaction");
 
         assert_eq!(last_summary(&messages), Some("the summary"));
-        let sent = provider.sent.lock().expect("not poisoned").clone();
-        let [Message::User(refused)] = &sent[0][..] else {
-            panic!("one user message: {:?}", sent[0]);
+        let sent: Vec<String> = provider
+            .sent
+            .lock()
+            .expect("not poisoned")
+            .iter()
+            .map(|request| match &request[..] {
+                [Message::User(prompt)] => prompt.clone(),
+                other => panic!("one user message: {other:?}"),
+            })
+            .collect();
+        let [whole, oldest_clipped, two_clipped, dropped] = &sent[..] else {
+            panic!("four summary requests: {}", sent.len());
         };
+        assert!(whole.contains(&"o".repeat(4_000)));
+        assert!(oldest_clipped.contains("[User]: one"));
+        assert!(!oldest_clipped.contains(&"o".repeat(4_000)), "clipped");
+        assert!(two_clipped.contains("[User]: one") && !two_clipped.contains(&"t".repeat(4_000)));
+        assert!(
+            !dropped.contains("[User]: one"),
+            "the oldest exchange went last"
+        );
+        assert!(
+            dropped.contains("[1 older exchange omitted]"),
+            "and says so"
+        );
+        assert!(dropped.contains("[User]: three"), "the newest stays");
+        assert!(
+            whole.len() > oldest_clipped.len()
+                && oldest_clipped.len() > two_clipped.len()
+                && two_clipped.len() > dropped.len()
+        );
+    }
+
+    /// A refused summary request is shortened, oldest exchange first, before
+    /// any exchange is left out: here leaving out the oldest tool result is
+    /// enough, so every question still reaches the summary.
+    #[tokio::test]
+    async fn a_refused_summary_request_shortens_before_it_drops() {
+        let provider = Scripted::script(vec![
+            Reply::Refused(Failure::Overflow),
+            Reply::Events(vec![StreamEvent::TextDelta("the summary".into())]),
+        ]);
+        let ctx = ToolContext::new(".".into());
+        let cancel = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(64);
+        let read = |n: &str| {
+            Message::Assistant(AssistantMessage {
+                tool_calls: vec![call(n, "read", "{}")],
+                ..AssistantMessage::default()
+            })
+        };
+        let mut messages = vec![
+            Message::System("sys".into()),
+            Message::User("one".into()),
+            read("1"),
+            Message::tool_result("1", "o".repeat(4_000)),
+            Message::User("two".into()),
+            read("2"),
+            Message::tool_result("2", "t".repeat(4_000)),
+            Message::User("three".into()),
+            read("3"),
+            Message::tool_result("3", "h".repeat(4_000)),
+            Message::User("last".into()),
+        ];
+        let mut spent = spend();
+        let mut last_usage = None;
+
+        Turn {
+            provider: &provider,
+            route: route(40),
+            tools: &[],
+            ctx: &ctx,
+            inbox: &crate::Inbox::default(),
+            receipts: None,
+            messages: &mut messages,
+            spend: &mut spent,
+            last_usage: &mut last_usage,
+            events: &tx,
+            cancel: &cancel,
+        }
+        .compact()
+        .await
+        .expect("the shortened request lands the compaction");
+
+        assert_eq!(last_summary(&messages), Some("the summary"));
+        let sent = provider.sent.lock().expect("not poisoned").clone();
         let [Message::User(retried)] = &sent[1][..] else {
             panic!("one user message: {:?}", sent[1]);
         };
-        assert!(refused.contains("[User]: one"));
-        assert!(!retried.contains("[User]: one"), "the oldest exchange went");
-        assert!(retried.contains("older exchange"), "and says so");
-        assert!(retried.contains("[User]: three"), "the newest stays");
+        for question in ["one", "two", "three"] {
+            assert!(
+                retried.contains(&format!("[User]: {question}")),
+                "{question} stays: {retried}"
+            );
+        }
+        assert!(!retried.contains("ooo"), "the oldest result went first");
+        assert!(retried.contains("[Tool result omitted]"), "and says so");
+        assert!(retried.contains("ttt") && retried.contains("hhh"));
+        assert!(!retried.contains("older exchange"), "nothing dropped");
     }
 
     /// Compacting cannot shrink a conversation whose system prompt alone

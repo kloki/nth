@@ -50,10 +50,14 @@ impl Compaction {
     };
 
     /// The buffer kept below the window: the configured one, or
-    /// `min(20_000, output)` by default.
-    pub fn reserved(&self, output: Option<u64>) -> u64 {
+    /// `min(20_000, output)` by default. A configured one at or above the
+    /// window, such as one set for a larger model, would leave the model no
+    /// room and compaction would never fire, so the default stands in.
+    pub fn reserved(&self, context_window: Option<u64>, output: Option<u64>) -> u64 {
+        let default = output.unwrap_or(DEFAULT_RESERVED).min(DEFAULT_RESERVED);
         match self.reserved {
-            0 => output.unwrap_or(DEFAULT_RESERVED).min(DEFAULT_RESERVED),
+            0 => default,
+            reserved if context_window.is_some_and(|window| reserved >= window) => default,
             reserved => reserved,
         }
     }
@@ -62,7 +66,8 @@ impl Compaction {
     /// window less the reserved buffer. `None` when no window is known, in
     /// which case nothing fires on its own.
     pub fn usable(&self, context_window: Option<u64>, output: Option<u64>) -> Option<u64> {
-        Some(context_window?.saturating_sub(self.reserved(output)))
+        let window = context_window?;
+        Some(window.saturating_sub(self.reserved(Some(window), output)))
     }
 
     /// The verbatim tail budget under a usable window: the configured one,
@@ -88,8 +93,8 @@ mod tests {
         let compaction = Compaction::default();
         assert!(compaction.auto);
         // min(20k, output).
-        assert_eq!(compaction.reserved(None), 20_000);
-        assert_eq!(compaction.reserved(Some(8_192)), 8_192);
+        assert_eq!(compaction.reserved(None, None), 20_000);
+        assert_eq!(compaction.reserved(None, Some(8_192)), 8_192);
         assert_eq!(
             compaction.usable(Some(200_000), Some(128_000)),
             Some(180_000)
@@ -106,7 +111,19 @@ mod tests {
             reserved: 1_000,
             preserve: 500,
         };
-        assert_eq!(configured.reserved(None), 1_000);
+        assert_eq!(configured.reserved(None, None), 1_000);
         assert_eq!(configured.preserve(Some(1_000_000)), 500);
+    }
+
+    #[test]
+    fn a_reserve_that_leaves_no_room_is_ignored() {
+        // Set for a large model, then used with a small one.
+        let large = Compaction {
+            reserved: 50_000,
+            ..Compaction::DEFAULT
+        };
+        assert_eq!(large.usable(Some(32_000), Some(8_000)), Some(24_000));
+        assert_eq!(large.usable(Some(50_000), None), Some(30_000));
+        assert_eq!(large.usable(Some(200_000), None), Some(150_000));
     }
 }

@@ -82,7 +82,8 @@ tool_timeout_secs = 900
 # catalogue entry. false turns it off.
 auto = true
 # The buffer kept below the window for the reply being written, in tokens.
-# 0 sizes it to the model: its output limit, at most 20000.
+# 0 sizes it to the model: its output limit, at most 20000. One at or above
+# a model's window would leave it no room, so that model gets the default.
 reserved = 0
 # Recent tokens a compaction keeps as text beside its summary. 0 sizes it
 # to the window: a quarter of it, between 2000 and 15000.
