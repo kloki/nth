@@ -9,6 +9,7 @@ mod sse;
 mod stream;
 #[cfg(test)]
 mod testing;
+mod wire;
 
 pub use auth::Credentials;
 pub use providers::{EndpointConfig, Providers, Unavailable};

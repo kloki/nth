@@ -6,10 +6,13 @@
 //! reports inside the stream, after the 200 status, into
 //! [`Error::Provider`].
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
 
 use futures::{Stream, StreamExt, stream::BoxStream};
-use nth_protocol::{BoxError, ContextOverflow, Request, Retry, StreamEvent};
+use nth_protocol::{BoxError, ContextOverflow, Request, Retry, StreamEvent, ToolCall};
 
 use crate::{
     http::{
@@ -52,8 +55,8 @@ pub(crate) enum Error {
         message: String,
         /// A rate limit or a server failure.
         retryable: bool,
-        /// A refusal as too long, which is compacted for like one refused
-        /// upfront. Only chat completions' gateways say so in-stream.
+        /// A refusal as too long, or a reply stopped because it filled the
+        /// window, which is compacted for like a request refused upfront.
         overflow: bool,
     },
     /// A refusal no wait fixes and you must act on, refused upfront or in
@@ -340,6 +343,22 @@ pub(crate) fn cut(after_text: bool, calls_dropped: bool, out: &mut Out) {
     } else {
         CUT_NOTE
     };
+    push_note(note, after_text, out);
+}
+
+/// Ends a reply the provider's content filter stopped, as [`cut`] ends one
+/// cut at the limit: its text is kept, its tool calls may be partial and
+/// are dropped, and the note says why, so the turn never ends in silence.
+pub(crate) fn filtered(after_text: bool, calls_dropped: bool, out: &mut Out) {
+    let note = if calls_dropped {
+        FILTER_NOTE_WITH_CALLS
+    } else {
+        FILTER_NOTE
+    };
+    push_note(note, after_text, out);
+}
+
+fn push_note(note: &str, after_text: bool, out: &mut Out) {
     let note = if after_text {
         format!("\n\n{note}")
     } else {
@@ -348,9 +367,39 @@ pub(crate) fn cut(after_text: bool, calls_dropped: bool, out: &mut Out) {
     out.push_back(Ok(StreamEvent::TextDelta(note)));
 }
 
+/// A reply the provider stopped, as `reason` says, because the input and
+/// the reply filled the context window: an overflow, which the session
+/// compacts for and replays, like a request refused as too long.
+pub(crate) fn window_filled(reason: &str) -> Error {
+    Error::Provider {
+        message: format!("provider error {reason}: the context window is full"),
+        retryable: false,
+        overflow: true,
+    }
+}
+
 pub(crate) const CUT_NOTE: &str = "[reply cut at the output token limit]";
 pub(crate) const CUT_NOTE_WITH_CALLS: &str =
     "[reply cut at the output token limit; its tool calls were dropped]";
+pub(crate) const FILTER_NOTE: &str = "[reply stopped by the provider's content filter]";
+pub(crate) const FILTER_NOTE_WITH_CALLS: &str =
+    "[reply stopped by the provider's content filter; its tool calls were dropped]";
+
+/// `calls`, by their place in the reply, each with an id. Some servers
+/// send none, or a gateway a `null` one. The result has to name its call,
+/// a server that checks ids refuses an empty one, and Anthropic refuses one
+/// the history already holds should the session switch to Claude, so the
+/// reply gets a random part shared by its calls and each call its place in
+/// the reply: `call_<random>_<index>`.
+pub(crate) fn with_ids(mut calls: BTreeMap<usize, ToolCall>) -> BTreeMap<usize, ToolCall> {
+    if calls.values().any(|call| call.id.is_empty()) {
+        let reply = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        for (index, call) in calls.iter_mut().filter(|(_, call)| call.id.is_empty()) {
+            call.id = format!("call_{reply}_{index}");
+        }
+    }
+    calls
+}
 
 /// Whether the protocol's closing event arrived and it emitted the end.
 pub(crate) enum Flow {

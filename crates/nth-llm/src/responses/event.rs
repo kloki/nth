@@ -1,13 +1,14 @@
 //! Every `data:` line is one JSON event whose `type` repeats the `event:`
 //! field, so the `event:` lines are ignored. Events and items this does not
 //! know (`response.created`, `response.function_call_arguments.delta`, ones
-//! added later) are skipped.
+//! added later) are skipped, and so is a frame without a `type` unless it
+//! carries an `error`. A `null` field reads as one left out.
 
 use serde::Deserialize;
 
 use super::provider_error;
 use crate::{
-    sse::{data, excerpt},
+    sse::{Untyped, data, error_text, excerpt, null_as_default, untyped},
     stream::Error,
 };
 
@@ -19,59 +20,90 @@ pub enum Event {
         rename = "response.output_text.delta",
         alias = "response.refusal.delta"
     )]
-    TextDelta { delta: String },
+    TextDelta {
+        #[serde(default, deserialize_with = "null_as_default")]
+        delta: String,
+    },
     /// OpenAI's models stream a summary of their reasoning, open models
     /// the reasoning itself.
     #[serde(
         rename = "response.reasoning_summary_text.delta",
         alias = "response.reasoning_text.delta"
     )]
-    ReasoningDelta { delta: String },
+    ReasoningDelta {
+        #[serde(default, deserialize_with = "null_as_default")]
+        delta: String,
+    },
     /// A summary comes in parts, each its own paragraph.
     #[serde(rename = "response.reasoning_summary_part.added")]
-    SummaryPart { summary_index: usize },
+    SummaryPart {
+        #[serde(default, deserialize_with = "null_as_default")]
+        summary_index: usize,
+    },
     /// An output item begun; only whether it is a tool call is read.
     #[serde(rename = "response.output_item.added")]
-    ItemAdded { item: AddedItem },
-    /// A finished output item; a tool call arrives whole in one.
+    ItemAdded {
+        #[serde(default, deserialize_with = "null_as_default")]
+        item: AddedItem,
+    },
+    /// A finished output item; a tool call arrives whole in one. Its
+    /// place is `None` where a gateway sent it as `null`.
     #[serde(rename = "response.output_item.done")]
-    ItemDone { output_index: usize, item: Item },
+    ItemDone {
+        output_index: Option<usize>,
+        #[serde(default, deserialize_with = "null_as_default")]
+        item: Item,
+    },
     #[serde(rename = "response.completed")]
-    Completed { response: Response },
+    Completed {
+        #[serde(default, deserialize_with = "null_as_default")]
+        response: Response,
+    },
     /// Stopped early, at the output limit or by a content filter.
     #[serde(rename = "response.incomplete")]
-    Incomplete { response: Response },
+    Incomplete {
+        #[serde(default, deserialize_with = "null_as_default")]
+        response: Response,
+    },
     #[serde(rename = "response.failed")]
-    Failed { response: Response },
+    Failed {
+        #[serde(default, deserialize_with = "null_as_default")]
+        response: Response,
+    },
     #[serde(rename = "error")]
     Error(ErrorEvent),
     #[serde(other)]
     Other,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Item {
     FunctionCall {
+        #[serde(default, deserialize_with = "null_as_default")]
         call_id: String,
+        #[serde(default, deserialize_with = "null_as_default")]
         name: String,
+        #[serde(default, deserialize_with = "null_as_default")]
         arguments: String,
     },
+    #[default]
     #[serde(other)]
     Other,
 }
 
 /// An output item as it begins, its fields still empty.
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AddedItem {
     FunctionCall,
+    #[default]
     #[serde(other)]
     Other,
 }
 
 /// The response as the closing events carry it, with only what is read.
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct Response {
     pub usage: Option<Usage>,
     pub incomplete_details: Option<IncompleteDetails>,
@@ -87,9 +119,9 @@ pub struct IncompleteDetails {
 /// included, which is what `nth_protocol::Usage::input` wants.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Deserialize)]
 pub struct Usage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub output_tokens: u64,
     pub input_tokens_details: Option<InputTokensDetails>,
     pub output_tokens_details: Option<OutputTokensDetails>,
@@ -165,10 +197,17 @@ pub(super) fn parse_line(line: &str) -> Result<Vec<Event>, Error> {
             None => provider_error(String::new(), "response failed".into()),
         }),
         Ok(event) => Ok(vec![event]),
-        Err(source) => Err(Error::Parse {
-            source,
-            line: excerpt(data),
-        }),
+        Err(source) => match untyped(data) {
+            Some(Untyped::Skip) => Ok(Vec::new()),
+            Some(Untyped::Error(error)) => Err(match ErrorBody::deserialize(&error) {
+                Ok(body) => body.into_error(),
+                Err(_) => provider_error(String::new(), error_text(&error)),
+            }),
+            None => Err(Error::Parse {
+                source,
+                line: excerpt(data),
+            }),
+        },
     }
 }
 
@@ -200,7 +239,7 @@ mod tests {
             vec![
                 Event::Other,
                 Event::ItemDone {
-                    output_index: 0,
+                    output_index: Some(0),
                     item: Item::Other
                 },
                 Event::ReasoningDelta { delta: "hm".into() },

@@ -76,6 +76,53 @@ impl<E> Parser<E> {
     }
 }
 
+/// For a field gateways may send as `null` where they mean absent: with
+/// `#[serde(default, deserialize_with = "null_as_default")]` both read as
+/// its default, so a `"delta": null` skips like an empty delta rather
+/// than failing the stream.
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + serde::Deserialize<'de>,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// What a payload without a `type` holds. Gateways send such frames as
+/// keep-alives, so they are skipped, unless one carries an `error`.
+pub(crate) enum Untyped {
+    Skip,
+    Error(serde_json::Value),
+}
+
+/// `data` as an untyped frame; `None` when it has a `type`, or is not an
+/// object at all, which the protocol's own parse reports.
+pub(crate) fn untyped(data: &str) -> Option<Untyped> {
+    #[derive(serde::Deserialize)]
+    struct Frame {
+        #[serde(rename = "type")]
+        kind: Option<serde::de::IgnoredAny>,
+        error: Option<serde_json::Value>,
+    }
+    let frame: Frame = serde_json::from_str(data).ok()?;
+    if frame.kind.is_some() {
+        return None;
+    }
+    Some(match frame.error {
+        Some(error) => Untyped::Error(error),
+        None => Untyped::Skip,
+    })
+}
+
+/// An untyped frame's error as its message: the text itself when it is a
+/// string, else its JSON.
+pub(crate) fn error_text(error: &serde_json::Value) -> String {
+    match error {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn excerpt(data: &str) -> String {
     match data.char_indices().nth(EXCERPT_CHARS) {
         Some((end, _)) => format!("{}…", &data[..end]),
