@@ -31,6 +31,20 @@ const UNREACHABLE_WINDOW: Duration = Duration::from_secs(60 * 60);
 /// right away rather than an unexplained stall.
 const RETRY_MAX_AFTER: Duration = Duration::from_secs(60);
 
+/// One step's finished reply: the message the history keeps, and whether
+/// it stopped at the output token limit, which only the loop needs.
+pub(crate) struct Streamed {
+    pub(crate) reply: AssistantMessage,
+    pub(crate) cut: Option<Cut>,
+}
+
+/// A reply stopped at the output token limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Cut {
+    /// Its partial tool calls were left out, so none ran.
+    pub(crate) calls_dropped: bool,
+}
+
 /// Why a step's reply did not finish.
 pub(crate) enum Stop {
     /// The provider failed; whether a retry can help is the provider's say.
@@ -50,7 +64,7 @@ impl Turn<'_> {
         last: bool,
         specs: &[ToolSpec],
         last_usage: &mut Option<Usage>,
-    ) -> Result<AssistantMessage, Stop> {
+    ) -> Result<Streamed, Stop> {
         let mut retries = Retries::default();
         loop {
             let error = match self.stream_attempt(last, specs, last_usage).await {
@@ -74,7 +88,7 @@ impl Turn<'_> {
         last: bool,
         specs: &[ToolSpec],
         last_usage: &mut Option<Usage>,
-    ) -> Result<AssistantMessage, Stop> {
+    ) -> Result<Streamed, Stop> {
         let (events, cancel) = (self.events, self.cancel);
         let effective = effective(self.messages);
         let sent = if last {
@@ -84,6 +98,7 @@ impl Turn<'_> {
         };
         let mut stream = self.open_once(self.route.request(&sent, specs)).await?;
         let mut reply = AssistantMessage::default();
+        let mut cut = None;
         loop {
             let event = tokio::select! {
                 biased;
@@ -106,6 +121,7 @@ impl Turn<'_> {
                     emit(events, cancel, Event::ReasoningDelta(text)).await;
                 }
                 StreamEvent::ToolCall(call) => reply.tool_calls.push(call),
+                StreamEvent::Cut { calls_dropped } => cut = Some(Cut { calls_dropped }),
                 StreamEvent::Usage(usage) => {
                     *last_usage = Some(usage);
                     self.spend.count(usage);
@@ -117,7 +133,7 @@ impl Turn<'_> {
                 }
             }
         }
-        Ok(reply)
+        Ok(Streamed { reply, cut })
     }
 
     /// Announces `retry` and waits out its delay; `false` when cancelled

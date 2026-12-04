@@ -233,7 +233,8 @@ mod tests {
     use crate::{
         http::RESPONSE_TIMEOUT,
         testing::{
-            chunks, reports_output, retry, runs_no_tools, serve_status, text, until, without_text,
+            chunks, cuts, reports_output, retry, runs_no_tools, serve_status, text, until,
+            without_text,
         },
     };
 
@@ -365,6 +366,7 @@ mod tests {
         let events = replay_bytes(fixture_until("event: message_delta"), FIXTURE.len()).await;
         assert!(matches!(events.last(), Some(Err(Error::Incomplete))));
         assert!(runs_no_tools(&events));
+        assert!(cuts(&events).is_empty(), "a dropped stream is no cut");
     }
 
     const CUT: &[u8] = include_bytes!("../../tests/fixtures/zen_messages_cut.sse");
@@ -373,6 +375,7 @@ mod tests {
     async fn a_reply_cut_at_the_limit_keeps_its_text() {
         let events = replay_bytes(CUT, CUT.len()).await;
         assert!(runs_no_tools(&events));
+        assert_eq!(cuts(&events), [false]);
         assert!(reports_output(&events, 200), "{events:?}");
         assert_eq!(
             text(events),
@@ -388,6 +391,7 @@ mod tests {
     async fn a_reply_cut_before_any_text_is_the_note_alone() {
         let input = without_text(CUT);
         let events = replay_bytes(input.as_bytes(), input.len()).await;
+        assert_eq!(cuts(&events), [false]);
         assert!(reports_output(&events, 200), "{events:?}");
         assert_eq!(text(events), [stream::CUT_NOTE]);
     }
@@ -401,6 +405,7 @@ mod tests {
         );
         let events = replay_bytes(input.as_bytes(), input.len()).await;
         assert!(runs_no_tools(&events));
+        assert_eq!(cuts(&events), [true]);
         assert_eq!(
             text(events),
             [
@@ -424,6 +429,7 @@ mod tests {
     async fn a_refused_reply_says_so() {
         let input = stopped_for("refusal");
         let events = replay_bytes(input.as_bytes(), input.len()).await;
+        assert!(cuts(&events).is_empty(), "a refused reply is no cut");
         assert_eq!(
             text(events),
             [
@@ -443,6 +449,7 @@ mod tests {
         );
         let events = replay_bytes(input.as_bytes(), input.len()).await;
         assert!(runs_no_tools(&events));
+        assert!(cuts(&events).is_empty(), "a refused reply is no cut");
         assert_eq!(
             text(events).last().map(String::as_str),
             Some(format!("\n\n{}", stream::FILTER_NOTE_WITH_CALLS).as_str())

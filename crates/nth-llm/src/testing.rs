@@ -43,6 +43,18 @@ pub(crate) fn text<E: std::fmt::Debug>(events: Vec<Result<StreamEvent, E>>) -> V
         .collect()
 }
 
+/// Each cut the reply reported, as whether its calls were dropped: one
+/// for a reply stopped at the output limit, none for any other end.
+pub(crate) fn cuts<E>(events: &[Result<StreamEvent, E>]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Ok(StreamEvent::Cut { calls_dropped }) => Some(*calls_dropped),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A `*_cut.sse` fixture without the lines that stream its text: a reply
 /// cut before it said anything, having only thought, if that.
 pub(crate) fn without_text(fixture: &[u8]) -> String {

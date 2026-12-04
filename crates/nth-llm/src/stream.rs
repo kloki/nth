@@ -13,6 +13,7 @@ use std::{
 
 use futures::{Stream, StreamExt, stream::BoxStream};
 use nth_protocol::{BoxError, ContextOverflow, Request, Retry, StreamEvent, ToolCall};
+pub(crate) use nth_protocol::{CUT_NOTE, CUT_NOTE_WITH_CALLS};
 
 use crate::{
     http::{
@@ -340,13 +341,13 @@ fn refresh_retryable(error: &nth_auth::Error) -> bool {
 /// What a protocol hands on while it reads its events.
 pub(crate) type Out = VecDeque<Result<StreamEvent, Error>>;
 
-/// Ends a reply cut at the model's output limit. Its text is an answer that
-/// ran long, so it is kept and the turn ends as answered; its tool calls
-/// have partial arguments and must not run, so the caller drops them. The
-/// note tells the model and the user why the reply stops where it does, and
-/// a model whose calls were dropped why nothing ran. It is set apart from
-/// the reply's text, but a reply with none is the note alone, never one
-/// that starts with blank lines.
+/// Ends a reply cut at the model's output limit. Its text is kept; its
+/// tool calls have partial arguments and must not run, so the caller drops
+/// them. The note tells the model and the user why the reply stops where it
+/// does, and a model whose calls were dropped why nothing ran. It is set
+/// apart from the reply's text, but a reply with none is the note alone,
+/// never one that starts with blank lines. The [`StreamEvent::Cut`] after
+/// it is what has the session ask the model to go on.
 pub(crate) fn cut(after_text: bool, calls_dropped: bool, out: &mut Out) {
     let note = if calls_dropped {
         CUT_NOTE_WITH_CALLS
@@ -354,11 +355,14 @@ pub(crate) fn cut(after_text: bool, calls_dropped: bool, out: &mut Out) {
         CUT_NOTE
     };
     push_note(note, after_text, out);
+    out.push_back(Ok(StreamEvent::Cut { calls_dropped }));
 }
 
 /// Ends a reply the provider's content filter stopped, as [`cut`] ends one
 /// cut at the limit: its text is kept, its tool calls may be partial and
 /// are dropped, and the note says why, so the turn never ends in silence.
+/// Unlike a cut it ends the turn: asking again would only be filtered
+/// again.
 pub(crate) fn filtered(after_text: bool, calls_dropped: bool, out: &mut Out) {
     let note = if calls_dropped {
         FILTER_NOTE_WITH_CALLS
@@ -388,9 +392,6 @@ pub(crate) fn window_filled(reason: &str) -> Error {
     }
 }
 
-pub(crate) const CUT_NOTE: &str = "[reply cut at the output token limit]";
-pub(crate) const CUT_NOTE_WITH_CALLS: &str =
-    "[reply cut at the output token limit; its tool calls were dropped]";
 pub(crate) const FILTER_NOTE: &str = "[reply stopped by the provider's content filter]";
 pub(crate) const FILTER_NOTE_WITH_CALLS: &str =
     "[reply stopped by the provider's content filter; its tool calls were dropped]";

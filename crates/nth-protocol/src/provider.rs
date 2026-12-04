@@ -182,6 +182,13 @@ impl Effort {
     }
 }
 
+/// What a provider adds to the text of a reply cut at the output token
+/// limit, before [`StreamEvent::Cut`], so the model and the user see why
+/// it stops; with `_WITH_CALLS`, that its partial tool calls were dropped.
+pub const CUT_NOTE: &str = "[reply cut at the output token limit]";
+pub const CUT_NOTE_WITH_CALLS: &str =
+    "[reply cut at the output token limit; its tool calls were dropped]";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
     TextDelta(String),
@@ -189,6 +196,14 @@ pub enum StreamEvent {
     /// Emitted once the call's arguments are complete.
     ToolCall(ToolCall),
     Usage(Usage),
+    /// The reply stopped at the model's output token limit, after the note
+    /// saying so. The loop asks the model to go on, since a cut reply is
+    /// rarely the answer it meant to give. A cut reply's tool calls never
+    /// arrive, their arguments being partial; `calls_dropped` says it had
+    /// some, so the model knows to send them again.
+    Cut {
+        calls_dropped: bool,
+    },
 }
 
 /// Tokens one model reply used, as the provider reports them; added up,

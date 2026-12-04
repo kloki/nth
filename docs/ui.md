@@ -301,20 +301,22 @@ The chat tab is the transcript, which scrolls. While scrolled up, a grey scrollb
 
 **Transcript**
 
-| Entry        | Bar   | Shape                                                     |
-| ------------ | ----- | --------------------------------------------------------- |
-| Your message | green | Wrapped text under the bar                                |
-| Model answer | blue  | Wrapped text under the bar                                |
-| Thinking     | none  | `∴ thinking · 1.2s`, dim; the reasoning in italic below   |
-| Tool call    | cyan  | The tool's icon, name in cyan, summary in dim; one line   |
-| Turn summary | none  | `∎ model · N tool calls · 14.2s`, dim, after a blank line |
-| Interrupted  | none  | `⏹ interrupted · 3.0s` in yellow, after a blank line      |
-| Retry        | none  | `⟳ retrying in 2s · attempt 1`, dim, the icon yellow      |
-| Error        | red   | `✗ message` in red                                        |
+| Entry        | Bar   | Shape                                                            |
+| ------------ | ----- | ---------------------------------------------------------------- |
+| Your message | green | Wrapped text under the bar                                       |
+| Model answer | blue  | Wrapped text under the bar                                       |
+| Thinking     | none  | `∴ thinking · 1.2s`, dim; the reasoning in italic below          |
+| Tool call    | cyan  | The tool's icon, name in cyan, summary in dim; one line          |
+| Turn summary | none  | `∎ model · N tool calls · 14.2s`, dim, after a blank line        |
+| Interrupted  | none  | `⏹ interrupted · 3.0s` in yellow, after a blank line             |
+| Retry        | none  | `⟳ retrying in 2s · attempt 1`, dim, the icon yellow             |
+| Continued    | none  | `⟳ continued after the output token limit`, dim, the icon yellow |
+| Error        | red   | `✗ message` in red                                               |
 
 - **Tool icon.** Each tool has its own icon, so calls are told apart at a glance: `≡` read, `>` write, `±` edit, `Δ` apply_patch, `$` bash, `*` glob, `/` grep, `↓` webfetch, `?` websearch and question, `✦` skill, `▣` panel, and `•` for any other. There is no success mark: the icon is dim while the call runs and cyan once it is done. A failed call turns its icon and name red and shows the error's first line. The error and any output under the row lose their terminal escapes (colours, links, cursor moves) before they are drawn, since a program's coloured stderr can end up in either. A bash command stopped before its exit (Esc, its timeout) shows why on its row and keeps what it printed under it, also in a resumed session.
 - **Tool summary.** read and write show the path relative to the working directory. bash shows the command itself, not the model's description of it. skill shows the skill's name. question shows the questions' headers. A multi-line command shows its first line followed by `…`.
 - **Retry.** A provider error that a new attempt may fix shows as its own row, and the retried answer starts a fresh block under it. When this machine cannot reach the provider's host (its name does not resolve, or there is no route to it), the row names it first, `⟳ can't reach api.openai.com · retrying in 30s · attempt 12`, and nth keeps retrying for up to an hour, every 30 s at most, where other errors give up after five attempts.
+- **Continued.** A reply cut at the model's output token limit ends with a note saying so, `[reply cut at the output token limit]` (or `…; its tool calls were dropped`), and nth asks the model to go on by itself: the request it adds shows as the continued row, not as your message, after the rows of any notices that waited, and the next reply starts a fresh block under it. A prompt you sent while the cut reply streamed goes instead, as a prompt sent mid-turn does, so it never waits behind a continuation. After two continuations in a row, a third cut reply ends the turn. `nth run` ends the cut line and prints the same row, dim, on stderr.
 - **Turn summary.** `∎` closes the turn, as `∴` opens its thinking, and stays dim. The blank line above separates the summary from the last entry of the turn.
 
 **Tool output**

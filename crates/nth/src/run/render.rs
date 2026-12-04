@@ -5,6 +5,7 @@ use std::{io::Write, path::PathBuf};
 
 use nth_icons::icons;
 use nth_protocol::{Event, retry_label};
+use nth_session::inbox::{NoticeSummary, split_notices};
 use owo_colors::OwoColorize;
 
 pub struct Printer {
@@ -91,6 +92,13 @@ impl Printer {
                 };
                 eprintln!("{}", format!("{} {said}", icons().context).dimmed());
             }
+            // The continued reply starts on a line of its own, under a row
+            // saying why nth went on without you.
+            Event::Notice(text) if continues(text) => {
+                self.break_line();
+                let said = format!("{} continued after the output token limit", icons().retry);
+                eprintln!("{}", said.dimmed());
+            }
             // The headless run prints the result's summary, not the stream.
             Event::ToolFinished { .. }
             | Event::ToolOutput { .. }
@@ -136,6 +144,14 @@ impl Printer {
             None => {}
         }
     }
+}
+
+/// Whether the notice asks the model to go on after a reply cut at the
+/// output limit.
+fn continues(notice: &str) -> bool {
+    split_notices(notice)
+        .0
+        .contains(&NoticeSummary::OutputLimit)
 }
 
 #[cfg(test)]
@@ -264,6 +280,58 @@ mod tests {
         );
         assert!(stderr.contains("thinking more\nunfinished\n"), "{stderr:?}");
         assert!(stderr.contains("/other\n"), "{stderr:?}");
+    }
+
+    /// A reply cut at the output limit ends its line before the continued
+    /// one starts, under a row on stderr saying nth went on; other notices
+    /// print nothing. Run in a child process, since the printer writes to
+    /// the real streams.
+    #[test]
+    fn a_continued_reply_starts_on_a_new_line_under_a_row() {
+        const CHILD_CONTINUED: &str = "NTH_PRINTER_CONTINUED_CHILD";
+        if std::env::var_os(CHILD_CONTINUED).is_some() {
+            let mut printer = Printer::new(PathBuf::from("/repo"));
+            printer.event(&Event::TextDelta("first half".into()));
+            printer.event(&Event::TextDelta(format!("\n\n{}", nth_protocol::CUT_NOTE)));
+            printer.event(&Event::Notice(nth_session::output_limit_note(false).into()));
+            printer.event(&Event::TextDelta("second half".into()));
+            printer.event(&Event::Notice("a prompt sent mid-turn".into()));
+            printer.finish();
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "run::render::tests::a_continued_reply_starts_on_a_new_line_under_a_row",
+                "--nocapture",
+            ])
+            .env(CHILD_CONTINUED, "1")
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("runs the child");
+        assert!(child.status.success(), "{child:?}");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = unstyle(&String::from_utf8_lossy(&child.stderr));
+        assert!(
+            stdout.contains(&format!(
+                "first half\n\n{}\nsecond half\n",
+                nth_protocol::CUT_NOTE
+            )),
+            "{stdout:?}"
+        );
+        let rows: Vec<&str> = stderr
+            .lines()
+            .filter(|row| row.contains("continued"))
+            .collect();
+        assert_eq!(
+            rows,
+            [format!(
+                "{} continued after the output token limit",
+                icons().retry
+            )],
+            "{stderr:?}"
+        );
+        assert!(!stderr.contains("prompt sent"), "{stderr:?}");
     }
 
     /// A compaction shows on stderr as one row holding the summary's first

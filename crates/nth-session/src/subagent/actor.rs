@@ -6,7 +6,7 @@
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-use nth_protocol::{Event, Message, Provider, Tool};
+use nth_protocol::{CUT_NOTE, CUT_NOTE_WITH_CALLS, Event, Message, Provider, Tool};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::Instant,
@@ -17,7 +17,11 @@ use super::{
     Done, Job, Parent, State, Status, SubagentEvent, SubagentId, TaskNotice, TaskOutcome,
     TaskStall, task_outcome,
 };
-use crate::{Error, FrontEnd, Session, Spend, agent_loop::settle_unanswered};
+use crate::{
+    Error, FrontEnd, Session, Spend,
+    agent_loop::settle_unanswered,
+    inbox::{NoticeSummary, split_notices},
+};
 
 /// How long a turn has to end once it was cancelled, by its budget, a stop
 /// or a front-end that is gone, before the actor drops it. Cancelling is
@@ -554,17 +558,55 @@ async fn budget(timeout: Option<Duration>) {
 }
 
 /// The model's last answer: the message that ended the turn, since a turn
-/// ends when the model answers without tools.
+/// ends when the model answers without tools. A reply cut at the output
+/// limit and continued is part of it, without the note on where it was
+/// cut: the model was told not to repeat itself, so the last message alone
+/// would be the answer's tail.
 fn last_answer(session: &Session) -> String {
-    session
-        .messages
+    let messages = &session.messages;
+    let Some(end) = messages
         .iter()
-        .rev()
-        .find_map(|message| match message {
-            Message::Assistant(reply) => Some(reply.text.trim().to_string()),
-            _ => None,
-        })
-        .unwrap_or_default()
+        .rposition(|message| matches!(message, Message::Assistant(_)))
+    else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    let mut rest = &messages[..=end];
+    let mut continued = false;
+    while let [before @ .., Message::Assistant(reply)] = rest {
+        let text = reply.text.trim();
+        parts.push(if continued {
+            without_cut_note(text)
+        } else {
+            text
+        });
+        match before {
+            [earlier @ .., Message::User(said)] if asks_to_go_on(said) => {
+                rest = earlier;
+                continued = true;
+            }
+            _ => break,
+        }
+    }
+    parts.reverse();
+    parts.retain(|part| !part.is_empty());
+    parts.join("\n\n")
+}
+
+/// Whether `said` is the loop's hand-over after a cut reply: its note last,
+/// behind any notices that waited, and nothing you typed.
+fn asks_to_go_on(said: &str) -> bool {
+    let (notices, rest) = split_notices(said);
+    rest.is_empty() && notices.last() == Some(&NoticeSummary::OutputLimit)
+}
+
+/// `text` without the note a provider ends a cut reply with, which in a
+/// continued answer only marks a seam.
+fn without_cut_note(text: &str) -> &str {
+    [CUT_NOTE, CUT_NOTE_WITH_CALLS]
+        .into_iter()
+        .find_map(|note| text.strip_suffix(note))
+        .map_or(text, str::trim_end)
 }
 
 /// `false` once the front-end is gone, when the actor should end: nobody
@@ -648,6 +690,50 @@ mod tests {
             "one notice, the latest silence"
         );
         assert!(subagents.is_running(id), "a stall stops nothing");
+    }
+
+    #[test]
+    fn the_answer_holds_the_replies_continued_after_a_cut() {
+        let reply = |text: &str| {
+            Message::Assistant(nth_protocol::AssistantMessage {
+                text: text.into(),
+                ..Default::default()
+            })
+        };
+        use crate::agent_loop::output_limit;
+
+        let note = || Message::User(output_limit::note(false).into());
+        let mut session = session();
+        session.messages = vec![
+            Message::User("go".into()),
+            reply("looking"),
+            Message::User("<task id=\"2\"/>".into()),
+            reply(&format!("first half\n\n{CUT_NOTE}")),
+            note(),
+            // A reply cut before it said anything is the note alone.
+            reply(CUT_NOTE_WITH_CALLS),
+            note(),
+            reply("second half"),
+        ];
+
+        assert_eq!(last_answer(&session), "first half\n\nsecond half");
+
+        // Notices that waited ride in front of the note, in its message.
+        let monitor = "<monitor id=\"1\" description=\"ci\" log=\"/l/1.log\">\nfailed\n</monitor>";
+        session.messages[6] = Message::User(format!("{monitor}\n{}", output_limit::note(false)));
+        assert_eq!(last_answer(&session), "first half\n\nsecond half");
+        // A prompt you sent took the note's place: the answer starts after it.
+        session.messages[6] = Message::User("do the other thing".into());
+        assert_eq!(last_answer(&session), "second half");
+        session.messages[6] = note();
+
+        // A turn the third cut ended keeps its note: the answer stops there.
+        session.messages.push(note());
+        session.messages.push(reply(&format!("more\n\n{CUT_NOTE}")));
+        assert_eq!(
+            last_answer(&session),
+            format!("first half\n\nsecond half\n\nmore\n\n{CUT_NOTE}")
+        );
     }
 
     /// The jobs of an actor whose registry still holds it, and so goes
