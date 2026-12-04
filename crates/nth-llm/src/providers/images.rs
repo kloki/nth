@@ -1,7 +1,7 @@
 //! What a request's images become before it goes out: text where the
 //! model cannot see them or one is too large, and fewer of them where
-//! there are too many. The
-//! history is never changed, only the request built from it.
+//! there are too many. The history is never changed, only the request
+//! built from it.
 
 use nth_protocol::{
     IMAGE_REMOVED, Image, MAX_IMAGE_BYTES, Message, image_too_large, image_unsupported,
@@ -13,8 +13,10 @@ use nth_protocol::{
 /// track of them.
 const TRIGGER_BYTES: usize = 25 * 1024 * 1024;
 const MAX_IMAGES: usize = 50;
-/// Down to this, so the next few images do not trigger it again at once.
+/// Down to these, so the next few images do not move the cut again: each
+/// move changes the start of the request and so loses the prompt cache.
 const TARGET_BYTES: usize = 15 * 1024 * 1024;
+const TARGET_IMAGES: usize = 40;
 
 /// The messages to send in place of `messages`, or `None` when they carry
 /// no image and go as they are. `takes_images` is what the catalogue says
@@ -40,16 +42,31 @@ pub(super) fn prepare(messages: &[Message], takes_images: Option<bool>) -> Optio
     Some(messages)
 }
 
-/// Replaces the oldest images with the removal note while the request has
-/// more than `TRIGGER_BYTES` or `MAX_IMAGES`, until it is within
-/// `TARGET_BYTES` and `MAX_IMAGES`. The latest run of tool results is what
-/// the model just asked to see, so its images go only when they alone are
-/// past either bound, the largest first, until they are within.
+/// Replaces the oldest images with the removal note. The cut is where
+/// replaying the images oldest first puts it: whenever those kept pass
+/// `TRIGGER_BYTES` or `MAX_IMAGES`, the oldest go down to `TARGET_BYTES`
+/// and `TARGET_IMAGES`. So a new image moves it only once those since the
+/// cut pass a bound again, by many at once, and the requests between start
+/// the same, which keeps the provider's prompt cache. The latest run of
+/// tool results is what the model just asked to see, so its images go only
+/// when they alone are past either bound, the largest first, until they
+/// are within.
 fn bound(messages: &mut [Message]) {
     let sizes: Vec<usize> = images(messages).map(size).collect();
-    let (mut bytes, mut count) = (sizes.iter().sum::<usize>(), sizes.len());
-    let within = |bytes: usize, count: usize| bytes <= TRIGGER_BYTES && count <= MAX_IMAGES;
-    if within(bytes, count) {
+    let (mut cut, mut bytes, mut count) = (0, 0, 0);
+    for &size in &sizes {
+        bytes += size;
+        count += 1;
+        if bytes <= TRIGGER_BYTES && count <= MAX_IMAGES {
+            continue;
+        }
+        while bytes > TARGET_BYTES || count > TARGET_IMAGES {
+            bytes -= sizes[cut];
+            count -= 1;
+            cut += 1;
+        }
+    }
+    if cut == 0 {
         return;
     }
     let latest = messages
@@ -57,14 +74,14 @@ fn bound(messages: &mut [Message]) {
         .rposition(|m| matches!(m, Message::Assistant(_)))
         .map_or(0, |at| at + 1);
     let (older, latest) = messages.split_at_mut(latest);
-    replace(older, |image| {
-        if bytes <= TARGET_BYTES && count <= MAX_IMAGES {
-            return None;
-        }
-        bytes -= size(image);
-        count -= 1;
-        Some(IMAGE_REMOVED.to_string())
+    let cut = cut.min(images(older).count());
+    let mut at = 0;
+    replace(older, |_| {
+        at += 1;
+        (at <= cut).then(|| IMAGE_REMOVED.to_string())
     });
+    let (mut bytes, mut count) = (sizes[cut..].iter().sum::<usize>(), sizes.len() - cut);
+    let within = |bytes: usize, count: usize| bytes <= TRIGGER_BYTES && count <= MAX_IMAGES;
     if within(bytes, count) {
         return;
     }
@@ -260,6 +277,42 @@ mod tests {
             ],
             "the old one, then the oldest of the largest: 25 MiB left"
         );
+    }
+
+    /// A history of `count` 3 MiB images, each read in its own step.
+    fn steps(count: usize) -> Vec<Message> {
+        (0..count)
+            .flat_map(|i| [result(vec![image(&i.to_string(), 3 * MIB)]), assistant()])
+            .collect()
+    }
+
+    #[test]
+    fn a_new_image_moves_the_cut_only_past_the_trigger() {
+        // 27 MiB: the oldest four go, down to 15.
+        let before = prepare(&steps(9), Some(true)).expect("rewritten");
+        assert_eq!(kept(&before), ["4", "5", "6", "7", "8"]);
+        // 30 MiB in all, yet only 18 since the cut: the same four go, so
+        // the request starts as the last one did and its cache holds.
+        let after = prepare(&steps(10), Some(true)).expect("rewritten");
+        assert_eq!(after[..before.len()], before[..]);
+        assert_eq!(kept(&after), ["4", "5", "6", "7", "8", "9"]);
+        // Past the trigger again (27 MiB since the cut), it moves at once
+        // by several, down to the target.
+        let later = prepare(&steps(13), Some(true)).expect("rewritten");
+        assert_eq!(kept(&later), ["8", "9", "10", "11", "12"]);
+    }
+
+    #[test]
+    fn a_new_image_moves_the_count_cut_only_in_steps() {
+        let tiny = |count: usize| -> Vec<Message> {
+            (0..count)
+                .flat_map(|i| [result(vec![image(&i.to_string(), 1)]), assistant()])
+                .collect()
+        };
+        let before = prepare(&tiny(MAX_IMAGES + 1), Some(true)).expect("rewritten");
+        let after = prepare(&tiny(MAX_IMAGES + 2), Some(true)).expect("rewritten");
+        assert_eq!(after[..before.len()], before[..]);
+        assert_eq!(kept(&after).len(), TARGET_IMAGES + 1);
     }
 
     #[test]

@@ -61,7 +61,7 @@ pub(crate) async fn fetch<T: DeserializeOwned>(
     Ok(response.json().await?)
 }
 
-/// Only the models whose protocol nth speaks. Without a catalogue entry for
+/// Only the models whose protocol nth speaks and that can chat. Without a catalogue entry for
 /// the endpoint, everything it lists is assumed to speak chat completions,
 /// since that is what the endpoint is for, and what the catalogue knows of
 /// a model under another provider is borrowed, all but its price. An
@@ -85,6 +85,9 @@ pub(crate) fn select(
                 // Another provider's price is not this endpoint's.
                 None => (catalog.and_then(|c| catalog::borrowed(c, &id)), None),
             };
+            if model.is_some_and(|m| !m.chats()) {
+                return None;
+            }
             let Some(model) = model else {
                 return Some(ModelInfo {
                     id,
@@ -100,7 +103,7 @@ pub(crate) fn select(
             Some(ModelInfo {
                 id,
                 name: model.name.clone(),
-                context: model.limit.as_ref().and_then(|l| l.context),
+                context: model.window(),
                 output: model.limit.as_ref().and_then(|l| l.output),
                 efforts: model.efforts(),
                 origin: None,
@@ -286,6 +289,61 @@ mod tests {
         assert_eq!(models[2].name.as_deref(), Some("Grok Code"));
         assert_eq!(models[2].takes_images, Some(false));
         assert!(models[2].efforts.is_empty());
+    }
+
+    /// A catalogue whose `acme` provider serves `models`, at no URL.
+    fn acme(models: serde_json::Value) -> catalog::Catalog {
+        serde_json::from_value(serde_json::json!({"acme": {"models": models}}))
+            .expect("valid catalogue")
+    }
+
+    #[test]
+    fn the_window_is_the_smaller_of_the_input_and_context_limits() {
+        let catalog = acme(serde_json::json!({
+            "gpt-x": {"limit": {"context": 400_000, "input": 272_000, "output": 128_000}},
+            "roomy": {"limit": {"context": 200_000, "input": 300_000}},
+            "plain": {"limit": {"context": 200_000}},
+            "input-only": {"limit": {"input": 100_000}},
+        }));
+        let listed = ["gpt-x", "roomy", "plain", "input-only"].map(String::from);
+        let models = select(listed.into(), Some(&catalog), Some(&catalog["acme"]));
+        let window = |id: &str| models.iter().find(|m| m.id == id).and_then(|m| m.context);
+
+        assert_eq!(window("gpt-x"), Some(272_000), "the input limit");
+        assert_eq!(window("roomy"), Some(200_000), "the window holds the reply");
+        assert_eq!(window("plain"), Some(200_000));
+        assert_eq!(window("input-only"), Some(100_000));
+        assert_eq!(models[0].output, Some(128_000));
+
+        // Borrowed for an endpoint the catalogue has no entry for, too.
+        let models = select(vec!["gpt-x".into()], Some(&catalog), None);
+        assert_eq!(models[0].context, Some(272_000));
+    }
+
+    #[test]
+    fn models_that_cannot_chat_are_left_out() {
+        let catalog = acme(serde_json::json!({
+            "chat": {"type": "chat"},
+            "untyped": {},
+            "live": {"type": "realtime"},
+            "vectors": {"type": "embedding"},
+            "scores": {"type": "reranking"},
+        }));
+        let listed = ["chat", "untyped", "live", "vectors", "scores", "unlisted"].map(String::from);
+
+        let models = select(
+            listed.clone().into(),
+            Some(&catalog),
+            Some(&catalog["acme"]),
+        );
+        assert_eq!(ids(&models), ["chat", "unlisted", "untyped"]);
+
+        let models = select(listed.into(), Some(&catalog), None);
+        assert_eq!(
+            ids(&models),
+            ["chat", "unlisted", "untyped"],
+            "borrowed, too"
+        );
     }
 
     #[test]
