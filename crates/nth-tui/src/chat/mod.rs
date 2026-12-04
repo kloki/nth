@@ -2,6 +2,7 @@
 //! to, and how it draws.
 
 mod after_write;
+mod escapes;
 mod render;
 mod transcript;
 

@@ -311,7 +311,7 @@ The chat tab is the transcript, which scrolls. While scrolled up, a grey scrollb
 | Interrupted  | none  | `⏹ interrupted · 3.0s` in yellow, after a blank line      |
 | Error        | red   | `✗ message` in red                                        |
 
-- **Tool icon.** Each tool has its own icon, so calls are told apart at a glance: `≡` read, `>` write, `±` edit, `Δ` apply_patch, `$` bash, `*` glob, `/` grep, `↓` webfetch, `?` websearch and question, `✦` skill, `▣` panel, and `•` for any other. There is no success mark: the icon is dim while the call runs and cyan once it is done. A failed call turns its icon and name red and shows the error's first line.
+- **Tool icon.** Each tool has its own icon, so calls are told apart at a glance: `≡` read, `>` write, `±` edit, `Δ` apply_patch, `$` bash, `*` glob, `/` grep, `↓` webfetch, `?` websearch and question, `✦` skill, `▣` panel, and `•` for any other. There is no success mark: the icon is dim while the call runs and cyan once it is done. A failed call turns its icon and name red and shows the error's first line. The error and any output under the row lose their terminal escapes (colours, links, cursor moves) before they are drawn, since a program's coloured stderr can end up in either.
 - **Tool summary.** read and write show the path relative to the working directory. bash shows the command itself, not the model's description of it. skill shows the skill's name. question shows the questions' headers. A multi-line command shows its first line followed by `…`.
 - **Turn summary.** `∎` closes the turn, as `∴` opens its thinking, and stays dim. The blank line above separates the summary from the last entry of the turn.
 
@@ -511,7 +511,7 @@ An option can also carry a `preview`: several lines of text, such as an ASCII mo
 
 **In the chat.** The call's row is `? question  Auth, Checks`, with the dim icon while you answer. It stays one row once answered, like skill: the answers are for the model.
 
-**Several at once.** Tool calls run in parallel, so two can ask together; the second waits until the first is answered or declined. When the turn ends, any question still open goes with it.
+**Several at once.** Tool calls run in parallel, so two can ask together; the second waits until the first is answered or declined. A question that arrives while another panel is open (a picker, settings, search) waits too, until you close that panel, so keys meant for it never answer the question; the chat tab is magenta meanwhile. When the turn ends, any question still open or waiting goes with it.
 
 **Esc.** Declines: the panel goes, the prompt comes back with its text, and the model reads that you declined and carries on. Esc at the prompt cancels the turn, as it always does.
 
