@@ -111,6 +111,13 @@ impl Monitors {
         }
     }
 
+    /// The folder the monitors started now log in; `None` without a
+    /// front-end. Bash writes a command's output there from its start, so
+    /// that the log of one it moves to the background begins at the top.
+    pub fn log_dir(&self) -> Option<PathBuf> {
+        Some(self.0.as_ref()?.lock().log_dir.clone())
+    }
+
     /// Numbers a new monitor and tells the front-end it started. `None` when
     /// there is no front-end to hear from it. `stdin` is where the model's
     /// writes to it go, for a monitor started with an open stdin.
@@ -119,6 +126,22 @@ impl Monitors {
         description: &str,
         command: &str,
         stdin: Option<mpsc::Sender<StdinWrite>>,
+    ) -> Option<Registered> {
+        self.start(description, command, stdin, false).await
+    }
+
+    /// As `register`, for a monitor that reports only its end, never a line:
+    /// a bash command moved to the background.
+    pub async fn register_quiet(&self, description: &str, command: &str) -> Option<Registered> {
+        self.start(description, command, None, true).await
+    }
+
+    async fn start(
+        &self,
+        description: &str,
+        command: &str,
+        stdin: Option<mpsc::Sender<StdinWrite>>,
+        quiet: bool,
     ) -> Option<Registered> {
         let inner = self.0.as_ref()?;
         let registered = {
@@ -144,6 +167,7 @@ impl Monitors {
             description: description.to_string(),
             command: command.to_string(),
             log: registered.log.clone(),
+            quiet,
         };
         if inner.front_end.send(started).await.is_err() {
             inner.lock().running.remove(&registered.id);
@@ -343,9 +367,29 @@ mod tests {
                 description: "errors".into(),
                 command: "tail -f log".into(),
                 log: "/logs/1.log".into(),
+                quiet: false,
             })
         );
         assert_eq!(monitors.running(), 2);
+
+        let quiet = monitors
+            .register_quiet("tests", "cargo test")
+            .await
+            .unwrap();
+        assert_eq!(quiet.id, 3);
+        rx.recv().await;
+        assert_eq!(
+            rx.recv().await,
+            Some(MonitorEvent::Started {
+                id: 3,
+                description: "tests".into(),
+                command: "cargo test".into(),
+                log: "/logs/3.log".into(),
+                quiet: true,
+            })
+        );
+        assert_eq!(monitors.log_dir(), Some("/logs".into()));
+        assert_eq!(Monitors::default().log_dir(), None);
     }
 
     #[tokio::test]

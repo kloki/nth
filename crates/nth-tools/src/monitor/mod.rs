@@ -29,7 +29,13 @@ use crate::{
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
-const MAX_TIMEOUT_MS: u64 = 1_800_000;
+/// The tool's name, and its stop's: bash moves a command to the background
+/// only for an agent that may use both.
+pub(crate) const NAME: &str = "monitor";
+pub(crate) const STOP_NAME: &str = "monitor_stop";
+
+/// The longest a monitor runs, and a bash command moved to the background.
+pub(crate) const MAX_TIMEOUT_MS: u64 = 1_800_000;
 
 /// More combined output lines than this within [`FLOOD_WINDOW`] stop the monitor.
 const FLOOD_LINES: usize = 100;
@@ -51,7 +57,7 @@ struct Args {
 impl Tool for Monitor {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "monitor",
+            name: NAME,
             description: include_str!("description.txt").into(),
             parameters: json!({
                 "type": "object",
@@ -139,7 +145,7 @@ impl Tool for Monitor {
     }
 }
 
-async fn open_log(path: &Path) -> std::io::Result<File> {
+pub(crate) async fn open_log(path: &Path) -> std::io::Result<File> {
     if let Some(dir) = path.parent() {
         tokio::fs::create_dir_all(dir).await?;
     }
@@ -320,7 +326,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Pipe<R> {
 
 /// How a reaped command ended: its exit code, or the signal that killed
 /// it, which has no code.
-fn end_of(status: std::process::ExitStatus) -> MonitorEnd {
+pub(crate) fn end_of(status: std::process::ExitStatus) -> MonitorEnd {
     #[cfg(unix)]
     if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
         return MonitorEnd::Killed(signal);
@@ -556,7 +562,7 @@ struct StopArgs {
 impl Tool for MonitorStop {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "monitor_stop",
+            name: STOP_NAME,
             description: include_str!("stop.txt").into(),
             parameters: json!({
                 "type": "object",

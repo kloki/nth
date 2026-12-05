@@ -15,7 +15,7 @@ Before executing the command, please follow these steps:
 
 Usage notes:
   - The command argument is required.
-  - You can specify an optional timeout_ms in milliseconds (up to {max_timeout_ms}ms). If not specified, commands will time out after {default_timeout_ms}ms.
+  - You can specify an optional timeout_ms in milliseconds (up to {max_timeout_ms}ms; {default_timeout_ms}ms if not specified). In an interactive session where you may use monitor and monitor_stop, a command still running at its timeout moves to the background as a monitor and reports when it exits, instead of being killed; set timeout_ms low for commands that might hang, since they would otherwise sit in the background for up to {background_minutes} min. Elsewhere (a headless run, a subagent, an agent without those tools) the command is killed at its timeout.
   - It is very helpful if you write a clear, concise description of what this command does in 5-10 words.
   - A process the command starts in the background (`server &`) outlives it only when the command succeeds; when it exits with a non-zero code, everything it started is stopped with it. To leave something running and watch it, use the monitor tool where you have it.
   - stdout and stderr are combined. If the output exceeds {max_output_chars} characters, only its start and its end, about half each, are returned, with a marker saying how many characters were cut between them.

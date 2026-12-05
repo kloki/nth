@@ -24,6 +24,9 @@ pub enum MonitorEvent {
         description: String,
         command: String,
         log: PathBuf,
+        /// It sends no `Output`, only its end: a bash command moved to the
+        /// background, whose output goes to the log alone.
+        quiet: bool,
     },
     /// One line of output, or of what the model wrote to its stdin. Only
     /// stdout lines are events for the model.
@@ -62,6 +65,11 @@ pub enum MonitorEnd {
     },
     /// It printed more than the model could take in.
     Flooded,
+    /// A bash command moved to the background still ran this long after
+    /// the move, and was killed.
+    Expired {
+        after_ms: u64,
+    },
     Stopped(StoppedBy),
 }
 
@@ -99,6 +107,18 @@ impl fmt::Display for MonitorEnd {
                     "stopped: too many events, start it again with a tighter filter"
                 )
             }
+            MonitorEnd::Expired { after_ms } => match after_ms % 60_000 {
+                0 => write!(
+                    f,
+                    "expired: killed {} min after it moved to the background",
+                    after_ms / 60_000
+                ),
+                _ => write!(
+                    f,
+                    "expired: killed {}s after it moved to the background",
+                    after_ms / 1000
+                ),
+            },
             MonitorEnd::Stopped(StoppedBy::Model) => write!(f, "stopped with monitor_stop"),
             MonitorEnd::Stopped(StoppedBy::User) => write!(f, "stopped by the user"),
             MonitorEnd::Stopped(StoppedBy::Exit) => write!(f, "stopped: nth exited"),
@@ -128,4 +148,22 @@ pub struct Registered {
     pub stop: CancellationToken,
     /// Where it writes every line it reads, stdout and stderr.
     pub log: PathBuf,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expiry_reads_in_minutes_when_whole() {
+        let expired = |after_ms| MonitorEnd::Expired { after_ms }.to_string();
+        assert_eq!(
+            expired(1_800_000),
+            "expired: killed 30 min after it moved to the background"
+        );
+        assert_eq!(
+            expired(90_000),
+            "expired: killed 90s after it moved to the background"
+        );
+    }
 }

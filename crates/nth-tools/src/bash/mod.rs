@@ -1,3 +1,4 @@
+mod background;
 mod rtk;
 
 use std::{process::Stdio, time::Duration};
@@ -7,22 +8,25 @@ use nth_protocol::{INTERRUPTED, OutputSink, Tool, ToolContext, ToolResult, ToolS
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use self::rtk::Rtk;
+use self::{
+    background::{BOUNDS, Bounds, Running, Tee},
+    rtk::Rtk,
+};
 use crate::{
     command_output::Cleaner,
-    output,
-    process::{self, Ends, MIN_TIMEOUT_MS, Outcome, Receiver},
+    monitor, output,
+    process::{self, Ends, MIN_TIMEOUT_MS, Outcome, Receiver, Released},
 };
 
 /// Told to the model when rtk rewrites its commands, so it can follow the
 /// pointers rtk leaves in what it cut.
 const RTK_NOTE: &str = "\n# rtk\n- Common commands (git, cargo, test runners, linters and more) run through rtk, which compresses their output; the result then ends with the command that actually ran. Where rtk points to the full output with `rtk recall <id>`, run that to see it.\n";
 
-/// How long before the session's tool ceiling a command is stopped: time
-/// for the rtk rewrite (up to 2 s) that runs before bash's clock starts,
-/// and to kill the command and hand over its output before the ceiling
-/// drops the call.
-const BEFORE_CEILING: Duration = Duration::from_secs(5);
+/// How long before the session's tool ceiling a command is stopped or moved
+/// to the background: time for the rtk rewrite (up to 2 s) that runs
+/// before bash's clock starts, and to hand over its output before the
+/// ceiling drops the call.
+pub(crate) const BEFORE_CEILING: Duration = Duration::from_secs(5);
 
 /// How long a command may run.
 #[derive(Debug, PartialEq)]
@@ -58,13 +62,25 @@ impl Default for BashConfig {
     }
 }
 
-#[derive(Default)]
 pub struct Bash {
     config: BashConfig,
     /// Runs until the command exits or the call is dropped, whatever
     /// `timeout_ms` says.
     untimed: bool,
     rtk: Option<Rtk>,
+    /// How far a command moved to the background may go.
+    bounds: Bounds,
+}
+
+impl Default for Bash {
+    fn default() -> Self {
+        Self {
+            config: BashConfig::default(),
+            untimed: false,
+            rtk: None,
+            bounds: BOUNDS,
+        }
+    }
 }
 
 impl Bash {
@@ -72,8 +88,8 @@ impl Bash {
         let rtk = config.rtk.then(Rtk::find).flatten();
         Self {
             config,
-            untimed: false,
             rtk,
+            ..Self::default()
         }
     }
 
@@ -108,7 +124,35 @@ impl Bash {
         Self {
             config,
             untimed: true,
-            rtk: None,
+            ..Self::default()
+        }
+    }
+
+    /// What the model is told of a command moved to the background, after
+    /// the output it printed so far.
+    fn moved_note(&self, limit: &Limit, moved: &background::Moved) -> String {
+        include_str!("backgrounded.md")
+            .trim_end()
+            .replace("{ms}", &limit.ms.to_string())
+            .replace("{id}", &moved.id.to_string())
+            .replace("{log_note}", &moved.log_note)
+            .replace(
+                "{minutes}",
+                &(self.bounds.lifetime.as_secs() / 60).to_string(),
+            )
+    }
+
+    /// Why a command was killed at its timeout, where it could not move to
+    /// the background.
+    fn timed_out(limit: &Limit) -> String {
+        let ms = limit.ms;
+        match limit.ceiling {
+            true => format!(
+                "command terminated after {ms} ms, before the session's time limit for one tool call; a larger timeout would be cut the same. If it is expected to take longer, run it in the background with the monitor tool where you have it, or split it into shorter commands."
+            ),
+            false => format!(
+                "command terminated after exceeding timeout {ms} ms. If it is expected to take longer and is not waiting for input, retry with a larger timeout."
+            ),
         }
     }
 }
@@ -120,9 +164,22 @@ impl Bash {
 struct Args {
     command: String,
     timeout_ms: Option<u64>,
-    /// For the user watching; the schema asks for it, so it is taken.
-    #[serde(default, rename = "description")]
-    _description: Option<String>,
+    /// For the user watching, and the label of the monitor a command
+    /// moved to the background becomes.
+    #[serde(default)]
+    description: Option<String>,
+}
+
+/// Whether a command still running at its timeout can move to the
+/// background: a front-end hears from monitors, and the agent the session
+/// runs as may use the monitor tools the move names, so it is never told
+/// to stop one with a tool it lacks.
+fn can_move(ctx: &ToolContext) -> bool {
+    ctx.monitors.reaches_front_end()
+        && ctx
+            .agent
+            .as_ref()
+            .is_none_or(|agent| agent.allows(monitor::NAME) && agent.allows(monitor::STOP_NAME))
 }
 
 /// Models pass a directory to run in, which bash does not take: each
@@ -169,6 +226,10 @@ impl Tool for Bash {
             .replace(
                 "{max_output_chars}",
                 &self.config.max_output_chars.to_string(),
+            )
+            .replace(
+                "{background_minutes}",
+                &(self.bounds.lifetime.as_secs() / 60).to_string(),
             );
         if self.rtk.is_some() {
             description.push_str(RTK_NOTE);
@@ -206,22 +267,82 @@ impl Tool for Bash {
                 None => None,
             };
             let command = rewritten.as_deref().unwrap_or(&args.command);
-            let mut child = process::shell(&format!("exec 2>&1\n{command}"), &ctx.cwd, &ctx.session)
-                .stdout(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("failed to start bash: {e}"))?;
+            let mut child =
+                process::shell(&format!("exec 2>&1\n{command}"), &ctx.cwd, &ctx.session)
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("failed to start bash: {e}"))?;
             let mut stdout = child.stdout.take().ok_or("bash stdout is not piped")?;
 
-            // Streamed before it is kept, so the chat shows all of it
-            // while the model is shown its ends.
-            let mut shown = Shown::new(&ctx.output, max_chars);
-            let timeout = (!self.untimed).then(|| Duration::from_millis(limit.ms));
+            // Moved to the background at its timeout where it can be;
+            // killed there otherwise, as in `nth run`.
+            let background = !self.untimed && can_move(ctx);
+            let tee = match background {
+                true => Tee::create(&ctx.monitors, self.bounds.log_bytes).await,
+                false => None,
+            };
+            // The chat is shown all of it, the model its ends. Each chunk
+            // is kept (and teed) before it is streamed: an Esc that cuts a
+            // receive blocked on the chat's channel short then loses lines
+            // only from the chat, never from the model's result.
+            let mut shown = Shown::new(&ctx.output, max_chars, tee);
+            let timeout = Duration::from_millis(limit.ms);
             // Heeding the cancel lets the session loop wait for this call
             // to answer with what the command printed before you stopped
             // it, rather than drop it with nothing.
             let stop = ctx.cancel.requested();
-            let outcome =
-                process::run_to_exit(&mut child, &mut stdout, timeout, stop, &mut shown).await;
+            let outcome = if self.untimed {
+                process::run_to_exit(&mut child, &mut stdout, None, stop, &mut shown).await
+            } else if background {
+                match process::run_or_release(&mut child, &mut stdout, timeout, stop, &mut shown)
+                    .await
+                {
+                    Released::Ended(outcome) => outcome,
+                    Released::Running(guard) => {
+                        let Shown {
+                            cleaner,
+                            mut streamed,
+                            mut kept,
+                            tee,
+                        } = shown;
+                        streamed.finish().await;
+                        let out = kept.text();
+                        let running = Running {
+                            child,
+                            stdout,
+                            guard,
+                            cleaner,
+                            tee,
+                        };
+                        let description = args.description.as_deref().unwrap_or(&args.command);
+                        let moved = background::hand_off(
+                            &ctx.monitors,
+                            description,
+                            &args.command,
+                            running,
+                            &out,
+                            self.bounds,
+                        )
+                        .await;
+                        // The front-end left as it timed out: killed, as
+                        // where there is none.
+                        let Some(moved) = moved else {
+                            return Err(failure(&Self::timed_out(&limit), &out));
+                        };
+                        let mut note = self.moved_note(&limit, &moved);
+                        if let Some(rewritten) = &rewritten {
+                            note.push_str(&format!("\n\n(ran as `{rewritten}`)"));
+                        }
+                        if !out.is_empty() {
+                            note.insert_str(0, "\n\n");
+                        }
+                        streamed.send(note.as_bytes()).await;
+                        return Ok(format!("{out}{note}"));
+                    }
+                }
+            } else {
+                process::run_to_exit(&mut child, &mut stdout, Some(timeout), stop, &mut shown).await
+            };
             let Shown {
                 mut streamed,
                 mut kept,
@@ -232,18 +353,7 @@ impl Tool for Bash {
             let mut out = kept.text();
             let status = match outcome {
                 Outcome::Exited(status) => status,
-                Outcome::TimedOut => {
-                    let ms = limit.ms;
-                    let reason = match limit.ceiling {
-                        true => format!(
-                            "command terminated after {ms} ms, before the session's time limit for one tool call; a larger timeout would be cut the same. If it is expected to take longer, run it in the background with the monitor tool where you have it, or split it into shorter commands."
-                        ),
-                        false => format!(
-                            "command terminated after exceeding timeout {ms} ms. If it is expected to take longer and is not waiting for input, retry with a larger timeout."
-                        ),
-                    };
-                    return Err(failure(&reason, &out));
-                }
+                Outcome::TimedOut => return Err(failure(&Self::timed_out(&limit), &out)),
                 Outcome::Failed(e) => return Err(failure(&format!("command killed: {e}"), &out)),
                 Outcome::Stopped => return Err(failure(INTERRUPTED, &out)),
             };
@@ -281,20 +391,23 @@ fn failure(reason: &str, out: &str) -> String {
     }
 }
 
-/// Where a command's output goes, cleaned once for both: all of it to the
-/// chat, its ends to the model.
+/// Where a command's output goes, cleaned once for all: all of it to the
+/// chat, its ends to the model, and all of it to the tee, for a command
+/// that may move to the background.
 struct Shown<'a> {
     cleaner: Cleaner,
     streamed: Streamed<'a>,
     kept: Ends,
+    tee: Option<Tee>,
 }
 
 impl<'a> Shown<'a> {
-    fn new(sink: &'a OutputSink, max_chars: usize) -> Self {
+    fn new(sink: &'a OutputSink, max_chars: usize, tee: Option<Tee>) -> Self {
         Self {
             cleaner: Cleaner::default(),
             streamed: Streamed::new(sink),
             kept: Ends::new(max_chars),
+            tee,
         }
     }
 }
@@ -303,6 +416,9 @@ impl Receiver for Shown<'_> {
     async fn receive(&mut self, bytes: &[u8]) {
         let clean = self.cleaner.push(bytes);
         self.kept.push_clean(&clean);
+        if let Some(tee) = &mut self.tee {
+            tee.write(&clean).await;
+        }
         self.streamed.push(&clean).await;
     }
 }
@@ -430,7 +546,7 @@ mod tests {
     async fn never_splits_a_character_across_sends() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let sink = OutputSink::new(tx, "1".into());
-        let mut shown = Shown::new(&sink, 100);
+        let mut shown = Shown::new(&sink, 100, None);
         shown.receive(&[b'a', 0xe2, 0x82]).await;
         assert!(rx.try_recv().is_err());
         shown.receive(&[0xac, b'\n', b'b']).await;
@@ -632,7 +748,12 @@ mod tests {
             rtk: false,
             ..BashConfig::default()
         });
-        assert!(bash.spec().description.contains("time out after 50ms"));
+        let description = bash.spec().description;
+        assert!(
+            description.contains("50ms if not specified"),
+            "{description}"
+        );
+        assert!(description.contains("up to 30 min"), "{description}");
         let out = bash
             .call(
                 json!({ "command": "printf abcdef", "description": "t" }),

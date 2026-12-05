@@ -32,10 +32,11 @@ impl App {
                 description,
                 command,
                 log,
+                quiet,
             } => {
                 self.monitor_tabs
                     .views
-                    .insert(id, MonitorView::new(description, command, log));
+                    .insert(id, MonitorView::new(description, command, log, quiet));
                 // Opened, not shown: you keep looking at the chat while the
                 // model works.
                 self.content.add(Tab::Monitor(id));

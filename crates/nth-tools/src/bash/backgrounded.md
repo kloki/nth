@@ -1,0 +1,1 @@
+The command was still running after {ms} ms, so it moved to the background as monitor {id} rather than being killed. {log_note} You will get a notice when it exits: do not sleep or poll for it, and do not start another copy while it runs. It is killed if it still runs {minutes} min from now; stop it sooner with monitor_stop.

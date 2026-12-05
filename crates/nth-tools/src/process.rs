@@ -8,6 +8,7 @@ use std::{
     collections::VecDeque,
     io,
     path::Path,
+    pin::Pin,
     process::{ExitStatus, Stdio},
     time::Duration,
 };
@@ -68,6 +69,7 @@ pub(crate) fn shell(script: &str, cwd: &Path, session: &str) -> Command {
 /// disarm it (set it to `None`) once the command has exited and been
 /// reaped, so processes a command that succeeded put in the background
 /// live on; after a failure, only once `end_group` is done with them.
+#[derive(Debug)]
 pub(crate) struct KillGroupOnDrop(pub(crate) Option<u32>);
 
 impl Drop for KillGroupOnDrop {
@@ -299,6 +301,17 @@ pub(crate) enum Outcome {
     Failed(io::Error),
 }
 
+/// What `run_or_release` hands back.
+#[derive(Debug)]
+pub(crate) enum Released {
+    /// It ended before its timeout, as `run_to_exit` would have it.
+    Ended(Outcome),
+    /// Its timeout came while it ran: it is left running, its output still
+    /// in the pipe for the caller to go on reading, and the guard, armed,
+    /// kills its group when dropped.
+    Running(KillGroupOnDrop),
+}
+
 /// Hands the command's output to `receiver` until bash itself exits, rather
 /// than until stdout closes, which processes it put in the background can
 /// delay forever; within `timeout` when there is one, and until `stop`
@@ -312,40 +325,106 @@ pub(crate) async fn run_to_exit(
     stop: impl Future<Output = ()>,
     receiver: &mut impl Receiver,
 ) -> Outcome {
-    let mut abandoned = KillGroupOnDrop(child.id());
+    let guard = KillGroupOnDrop(child.id());
     let mut chunk = vec![0; CHUNK];
-    let exit = async {
-        loop {
-            tokio::select! {
-                read = stdout.read(&mut chunk) => match read {
-                    Ok(0) => return child.wait().await,
-                    Ok(n) => receiver.receive(&chunk[..n]).await,
-                    Err(e) => return Err(e),
-                },
-                status = child.wait() => return status,
-            }
-        }
-    };
-    let ran = async {
-        match timeout {
-            Some(timeout) => tokio::time::timeout(timeout, exit).await.ok(),
-            None => Some(exit.await),
-        }
-    };
-    // Polled until the group is ended, so a caller that heeds a cancel
-    // through it (bash) still listens while a failed command's group ends,
-    // and the exit it already has is not thrown away. It is not dropped
-    // before the drain either, which stays within the loop's grace.
     tokio::pin!(stop);
-    let outcome = tokio::select! {
-        biased;
-        () = &mut stop => Outcome::Stopped,
-        ran = ran => match ran {
-            Some(Ok(status)) => Outcome::Exited(status),
-            Some(Err(e)) => Outcome::Failed(e),
-            None => Outcome::TimedOut,
-        },
+    let waited = wait(child, stdout, timeout, stop.as_mut(), receiver, &mut chunk).await;
+    finish(child, stdout, guard, waited, stop, receiver, &mut chunk).await
+}
+
+/// As `run_to_exit`, except that a command still running at `timeout` is
+/// not killed but handed back running, for a caller that moves it to the
+/// background rather than lose the work done so far.
+pub(crate) async fn run_or_release(
+    child: &mut Child,
+    stdout: &mut (impl AsyncRead + Unpin),
+    timeout: Duration,
+    stop: impl Future<Output = ()>,
+    receiver: &mut impl Receiver,
+) -> Released {
+    let guard = KillGroupOnDrop(child.id());
+    let mut chunk = vec![0; CHUNK];
+    tokio::pin!(stop);
+    match wait(
+        child,
+        stdout,
+        Some(timeout),
+        stop.as_mut(),
+        receiver,
+        &mut chunk,
+    )
+    .await
+    {
+        Outcome::TimedOut => Released::Running(guard),
+        waited => {
+            Released::Ended(finish(child, stdout, guard, waited, stop, receiver, &mut chunk).await)
+        }
+    }
+}
+
+/// Reads the command's output until bash exits, its timeout or its stop.
+/// The timeout is an arm of the loop rather than a wrapper around it, so
+/// it never cuts a `receive` short: a command handed back running must
+/// not lose output its receiver was halfway through writing down. A stop
+/// does cut one short, as one waiting on a full front-end channel: the
+/// command is killed then, so nothing is handed on that could miss it.
+async fn wait(
+    child: &mut Child,
+    stdout: &mut (impl AsyncRead + Unpin),
+    timeout: Option<Duration>,
+    mut stop: Pin<&mut impl Future<Output = ()>>,
+    receiver: &mut impl Receiver,
+    chunk: &mut [u8],
+) -> Outcome {
+    let deadline = async {
+        match timeout {
+            Some(timeout) => tokio::time::sleep(timeout).await,
+            None => std::future::pending().await,
+        }
     };
+    tokio::pin!(deadline);
+    // Once stdout closes only bash's exit is left to wait for, still within
+    // the timeout: a command can close its output and go on running.
+    let mut open = true;
+    // Biased, with the read last: a command that never stops printing
+    // would otherwise starve its stop, its timeout and its exit.
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut stop => return Outcome::Stopped,
+            () = &mut deadline => return Outcome::TimedOut,
+            status = child.wait() => return match status {
+                Ok(status) => Outcome::Exited(status),
+                Err(e) => Outcome::Failed(e),
+            },
+            read = stdout.read(chunk), if open => match read {
+                Ok(0) => open = false,
+                Ok(n) => tokio::select! {
+                    biased;
+                    () = &mut stop => return Outcome::Stopped,
+                    () = receiver.receive(&chunk[..n]) => {}
+                },
+                Err(e) => return Outcome::Failed(e),
+            },
+        }
+    }
+}
+
+/// Ends what `wait` left: kills a command that is still running, ends
+/// what a failed one left in its group, and takes the output still in the
+/// pipe.
+async fn finish(
+    child: &mut Child,
+    stdout: &mut (impl AsyncRead + Unpin),
+    mut guard: KillGroupOnDrop,
+    outcome: Outcome,
+    mut stop: Pin<&mut impl Future<Output = ()>>,
+    receiver: &mut impl Receiver,
+    chunk: &mut [u8],
+) -> Outcome {
+    // `stop` is polled until the group is ended, so a caller that heeds a
+    // cancel through it (bash) still listens while a failed command's group
+    // ends, and the exit it already has is not thrown away.
     match &outcome {
         // Reaped: what a command that succeeded put in the background is
         // meant to live on.
@@ -354,7 +433,7 @@ pub(crate) async fn run_to_exit(
         // what is left. A stop meanwhile kills it at once, and the exit
         // stands: the command had already ended.
         Outcome::Exited(_) => {
-            if let Some(pid) = abandoned.0 {
+            if let Some(pid) = guard.0 {
                 tokio::select! {
                     () = end_group(pid) => {}
                     () = &mut stop => kill_pid_group(pid),
@@ -365,12 +444,12 @@ pub(crate) async fn run_to_exit(
         // id surely ours.
         _ => kill_group(child),
     }
-    abandoned.0 = None;
+    guard.0 = None;
     // Processes the command put in the background may hold the pipe open
     // indefinitely; take what they already wrote and move on. After a kill
     // this takes up to DRAIN too, collecting what the group wrote before it.
     let _ = tokio::time::timeout(DRAIN, async {
-        while let Ok(n @ 1..) = stdout.read(&mut chunk).await {
+        while let Ok(n @ 1..) = stdout.read(chunk).await {
             receiver.receive(&chunk[..n]).await;
         }
     })
@@ -614,6 +693,94 @@ pub(crate) mod tests {
         assert!(started.elapsed() < TERM_GRACE, "killed without the grace");
         let sleep = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
         assert_process_gone(&sleep).await;
+    }
+
+    #[tokio::test]
+    async fn output_that_never_stops_starves_neither_the_timeout_nor_the_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = shell("yes", dir.path(), "")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let mut stdout = child.stdout.take().expect("piped");
+        let mut ends = Ends::new(100);
+        let timeout = Some(Duration::from_millis(300));
+        let outcome = tokio::time::timeout(
+            DEADLINE,
+            run_to_exit(
+                &mut child,
+                &mut stdout,
+                timeout,
+                std::future::pending(),
+                &mut ends,
+            ),
+        )
+        .await
+        .expect("the timeout came");
+        assert!(matches!(outcome, Outcome::TimedOut), "{outcome:?}");
+
+        // Bash exits while what it left behind keeps the pipe full.
+        let mut child = shell("yes & echo $! > pid; exit 0", dir.path(), "")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let group = child.id().expect("running");
+        let mut stdout = child.stdout.take().expect("piped");
+        let outcome = tokio::time::timeout(
+            DEADLINE,
+            run_to_exit(
+                &mut child,
+                &mut stdout,
+                None,
+                std::future::pending(),
+                &mut ends,
+            ),
+        )
+        .await;
+        // A success leaves its background running: ours to end.
+        signal_group(group, libc::SIGKILL);
+        let outcome = outcome.expect("the exit came");
+        assert!(
+            matches!(&outcome, Outcome::Exited(status) if status.success()),
+            "{outcome:?}"
+        );
+        let yes = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
+        assert_process_gone(&yes).await;
+    }
+
+    /// Takes the first output, then blocks as a full front-end channel does.
+    struct Blocks(std::sync::Arc<tokio::sync::Notify>);
+
+    impl Receiver for Blocks {
+        fn receive(&mut self, _: &[u8]) -> impl Future<Output = ()> + Send {
+            self.0.notify_one();
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_cuts_a_blocked_receive_short() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = shell("sleep 30 & echo $! > pid; echo hi; wait", dir.path(), "")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let mut stdout = child.stdout.take().expect("piped");
+        let received = std::sync::Arc::new(tokio::sync::Notify::new());
+        let stop = {
+            let received = received.clone();
+            async move { received.notified().await }
+        };
+        let mut blocks = Blocks(received);
+        let outcome = tokio::time::timeout(
+            DEADLINE,
+            run_to_exit(&mut child, &mut stdout, None, stop, &mut blocks),
+        )
+        .await
+        .expect("the stop came through");
+        assert!(matches!(outcome, Outcome::Stopped), "{outcome:?}");
+        let pid = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
+        assert_process_gone(&pid).await;
     }
 
     #[tokio::test]

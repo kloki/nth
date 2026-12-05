@@ -23,6 +23,9 @@ pub struct MonitorView {
     pub description: String,
     pub command: String,
     pub log: PathBuf,
+    /// A bash command moved to the background: it prints to its log only,
+    /// so the tab has no lines to show.
+    quiet: bool,
     started: Instant,
     /// Stdout lines so far, which are the model's events.
     events: usize,
@@ -34,11 +37,12 @@ pub struct MonitorView {
 }
 
 impl MonitorView {
-    pub fn new(description: String, command: String, log: PathBuf) -> Self {
+    pub fn new(description: String, command: String, log: PathBuf, quiet: bool) -> Self {
         Self {
             description,
             command,
             log,
+            quiet,
             started: Instant::now(),
             events: 0,
             lines: VecDeque::new(),
@@ -76,9 +80,10 @@ impl MonitorView {
         let dim = theme::dim();
         // The tab closes once the process stops, so it is always running.
         let elapsed = self.started.elapsed();
-        let events = match self.events {
-            1 => "1 event".to_string(),
-            n => format!("{n} events"),
+        let events = match (self.quiet, self.events) {
+            (true, _) => "output in the log".to_string(),
+            (false, 1) => "1 event".to_string(),
+            (false, n) => format!("{n} events"),
         };
         let mut log = self.log.display().to_string();
         if let Some(rest) = home.and_then(|home| log.strip_prefix(home)) {
@@ -98,6 +103,12 @@ impl MonitorView {
             ]),
             Line::default(),
         ];
+        if self.quiet {
+            lines.push(Line::styled(
+                "moved here from bash at its time limit; the model hears only how it ends",
+                dim,
+            ));
+        }
         if self.dropped > 0 {
             lines.push(Line::styled(
                 format!("… {} earlier lines in the log", self.dropped),
@@ -126,6 +137,7 @@ mod tests {
             "errors in the deploy log".into(),
             "tail -f".into(),
             "/l/1.log".into(),
+            false,
         )
     }
 
@@ -143,6 +155,17 @@ mod tests {
         let typed = lines.last().expect("a line");
         assert_eq!(typed.to_string(), "> 1+1");
         assert_eq!(typed.style.fg, Some(Color::Cyan));
+    }
+
+    #[test]
+    fn a_quiet_monitor_points_to_its_log_and_counts_no_events() {
+        let view = MonitorView::new("tests".into(), "cargo test".into(), "/l/2.log".into(), true);
+        let lines: Vec<String> = view.render(None).iter().map(Line::to_string).collect();
+        assert!(
+            lines[1].starts_with("running · 0s · output in the log · /l/2.log"),
+            "{lines:?}"
+        );
+        assert!(lines[3].starts_with("moved here from bash"), "{lines:?}");
     }
 
     #[test]
