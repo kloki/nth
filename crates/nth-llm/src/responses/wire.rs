@@ -5,16 +5,41 @@ use serde_json::{Value, json};
 
 use crate::wire::safe_name;
 
+/// Where the system prompt goes in a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum System {
+    /// A developer message in `input`, where each system message stands.
+    Developer,
+    /// The top-level `instructions`, the system messages joined.
+    Instructions,
+}
+
 /// `reasons` is whether the model is known to reason: its summary
 /// is then asked for even when the effort is left to the model.
 pub(super) fn body(
     model: &str,
     session_id: &str,
+    system: System,
     effort: Effort,
     reasons: bool,
     messages: &[Message],
     tools: &[ToolSpec],
 ) -> Value {
+    let as_instructions =
+        |m: &&Message| system == System::Instructions && matches!(m, Message::System(_));
+    let instructions: Vec<&str> = messages
+        .iter()
+        .filter(as_instructions)
+        .filter_map(|m| match m {
+            Message::System(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let input: Vec<Value> = messages
+        .iter()
+        .filter(|m| !as_instructions(m))
+        .flat_map(items)
+        .collect();
     let mut body = json!({
         "model": model,
         "stream": true,
@@ -24,8 +49,11 @@ pub(super) fn body(
         // Requests of one session share a prefix; this keeps them on the
         // same cache.
         "prompt_cache_key": session_id,
-        "input": messages.iter().flat_map(items).collect::<Vec<_>>(),
+        "input": input,
     });
+    if !instructions.is_empty() {
+        body["instructions"] = json!(instructions.join("\n\n"));
+    }
     if let Some(effort) = effort.wire() {
         body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
     } else if reasons {
@@ -38,9 +66,8 @@ pub(super) fn body(
 }
 
 /// A message as input items: a system message is a developer message
-/// where it stands, rather than the top-level `instructions`, which some
-/// models (GPT-6.2) never cache; an assistant reply is its text, if any,
-/// then one item per tool call. Reasoning is not sent back: replaying it
+/// where it stands, unless [`System::Instructions`] took it out first;
+/// an assistant reply is its text, if any, then one item per tool call. Reasoning is not sent back: replaying it
 /// needs the encrypted form the API returns, which nth does not keep.
 fn items(message: &Message) -> Vec<Value> {
     match message {
@@ -144,7 +171,15 @@ mod tests {
             parameters: json!({ "type": "object" }),
         }];
 
-        let body = body("gpt-x", "ses_1", Effort::Default, false, &messages, &tools);
+        let body = body(
+            "gpt-x",
+            "ses_1",
+            System::Developer,
+            Effort::Default,
+            false,
+            &messages,
+            &tools,
+        );
 
         assert_eq!(
             body,
@@ -184,7 +219,15 @@ mod tests {
             Message::User("Hi.".into()),
         ];
 
-        let body = body("gpt-x", "s", Effort::Default, false, &messages, &[]);
+        let body = body(
+            "gpt-x",
+            "s",
+            System::Developer,
+            Effort::Default,
+            false,
+            &messages,
+            &[],
+        );
 
         assert_eq!(body["input"][0]["role"], "developer");
         assert_eq!(body["input"][0]["content"][0]["text"], "You are nth.");
@@ -201,12 +244,45 @@ mod tests {
             Message::User("Hi.".into()),
         ];
 
-        let body = body("gpt-x", "s", Effort::Default, false, &messages, &[]);
+        let body = body(
+            "gpt-x",
+            "s",
+            System::Developer,
+            Effort::Default,
+            false,
+            &messages,
+            &[],
+        );
 
         let developer = |text: &str| json!({ "role": "developer", "content": [{ "type": "input_text", "text": text }] });
         assert_eq!(body["input"][0], developer("First."));
         assert_eq!(body["input"][1], developer("Second."));
         assert_eq!(body["input"][2]["role"], "user");
+    }
+
+    #[test]
+    fn instructions_take_the_system_messages_out_of_the_input() {
+        let messages = [
+            Message::System("First.".into()),
+            Message::System("Second.".into()),
+            Message::User("Hi.".into()),
+        ];
+
+        let body = body(
+            "gpt-x",
+            "s",
+            System::Instructions,
+            Effort::Default,
+            false,
+            &messages,
+            &[],
+        );
+
+        assert_eq!(body["instructions"], "First.\n\nSecond.");
+        assert_eq!(
+            body["input"],
+            json!([{ "role": "user", "content": [{ "type": "input_text", "text": "Hi." }] }])
+        );
     }
 
     #[test]
@@ -226,8 +302,9 @@ mod tests {
 
     #[test]
     fn reasons_with_a_summary_when_an_effort_is_chosen_or_the_model_reasons() {
-        let reasoning =
-            |effort, reasons| body("gpt-x", "s", effort, reasons, &[], &[])["reasoning"].clone();
+        let reasoning = |effort, reasons| {
+            body("gpt-x", "s", System::Developer, effort, reasons, &[], &[])["reasoning"].clone()
+        };
         assert_eq!(
             reasoning(Effort::High, false),
             json!({ "effort": "high", "summary": "auto" })
