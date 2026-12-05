@@ -24,7 +24,7 @@ use crate::{
 };
 
 const TITLE: &str = "resume session";
-const KEYS: &str = "type to filter · ↑↓ session · enter · esc";
+const KEYS: &str = "filter by title, place or id · ↑↓ session · enter · esc";
 
 /// The picker's bar and title; see `theme::panel_title`.
 const ACCENT: Color = Color::Magenta;
@@ -56,6 +56,7 @@ pub fn draw(frame: &mut Frame, area: Rect, picker: &SessionPicker) {
             sessions,
             filter,
             shown,
+            by_id,
             selected,
         } => {
             // The query row only once there is a list to filter.
@@ -75,6 +76,7 @@ pub fn draw(frame: &mut Frame, area: Rect, picker: &SessionPicker) {
                     sessions,
                     filter,
                     shown,
+                    by_id: *by_id,
                 },
                 *selected,
                 usize::from(list.width),
@@ -95,6 +97,7 @@ struct Listed<'a> {
     sessions: &'a [Summary],
     filter: &'a Filter,
     shown: &'a [usize],
+    by_id: bool,
 }
 
 /// One row per session matching the query: how long ago it was used, a ✓
@@ -111,6 +114,7 @@ fn rows<'a>(
         sessions,
         filter,
         shown,
+        by_id,
     } = listed;
     if shown.is_empty() {
         let message = if sessions.is_empty() && filter.is_empty() {
@@ -157,7 +161,12 @@ fn rows<'a>(
             let text = clip(&session.title, title_room);
             let place_room = content.saturating_sub(text.width());
             let place_text = clip(&place, place_room);
-            let hits = filter.indices(&haystack(session, home.as_deref()));
+            // An id is not drawn, so a session it found has nothing marked.
+            let hits = if by_id {
+                Vec::new()
+            } else {
+                filter.indices(&haystack(session, home.as_deref()))
+            };
             let mut spans = vec![
                 Span::styled(arrow, pick),
                 Span::styled(
@@ -224,6 +233,7 @@ mod tests {
             sessions,
             filter,
             shown,
+            by_id,
             selected,
         } = &picker.state
         else {
@@ -235,6 +245,7 @@ mod tests {
                 sessions,
                 filter,
                 shown,
+                by_id: *by_id,
             },
             *selected,
             80,
@@ -261,6 +272,50 @@ mod tests {
         let mut picker = loading(Ok(vec![summary("fix the parser", 1)]));
         picker.insert('z');
         assert_eq!(drawn(&picker), ["▎   no matches"]);
+    }
+
+    #[test]
+    fn a_session_found_by_id_has_nothing_marked() {
+        // Every digit of the query is in the title, so fuzzy matching would
+        // mark it.
+        let mut found = summary("abcdef title 12", 1);
+        found.id = Uuid::parse_str("abcdef12-0000-4000-8000-000000000001").unwrap();
+        found.cwd = "/abcdef".into();
+        let mut picker = loading(Ok(vec![found]));
+        for c in "abcdef12".chars() {
+            picker.insert(c);
+        }
+        let State::Ready {
+            sessions,
+            filter,
+            shown,
+            by_id,
+            selected,
+        } = &picker.state
+        else {
+            panic!("not ready")
+        };
+        let lines = rows(
+            &picker,
+            Listed {
+                sessions,
+                filter,
+                shown,
+                by_id: *by_id,
+            },
+            *selected,
+            80,
+            10,
+        );
+        assert!(drawn(&picker)[0].contains("abcdef title 12"));
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .all(|span| !span.style.add_modifier.contains(Modifier::UNDERLINED)),
+            "{:?}",
+            lines[0]
+        );
     }
 
     #[test]
@@ -300,6 +355,7 @@ mod tests {
             sessions,
             filter,
             shown,
+            by_id,
             selected,
         } = &picker.state
         else {
@@ -311,6 +367,7 @@ mod tests {
                 sessions,
                 filter,
                 shown,
+                by_id: *by_id,
             },
             *selected,
             80,
@@ -329,6 +386,7 @@ mod tests {
             sessions,
             filter,
             shown,
+            by_id,
             selected,
         } = &picker.state
         else {
@@ -340,6 +398,7 @@ mod tests {
                 sessions,
                 filter,
                 shown,
+                by_id: *by_id,
             },
             *selected,
             80,
@@ -360,6 +419,7 @@ mod tests {
             sessions,
             filter,
             shown,
+            by_id,
             selected,
         } = &picker.state
         else {
@@ -372,6 +432,7 @@ mod tests {
                     sessions,
                     filter,
                     shown,
+                    by_id: *by_id,
                 },
                 *selected,
                 width,
@@ -403,6 +464,7 @@ mod tests {
             sessions,
             filter,
             shown,
+            by_id,
             selected,
         } = &picker.state
         else {
@@ -416,6 +478,7 @@ mod tests {
                     sessions,
                     filter,
                     shown,
+                    by_id: *by_id,
                 },
                 *selected,
                 width,
@@ -458,6 +521,7 @@ mod tests {
             sessions,
             filter,
             shown,
+            by_id,
             selected,
         } = &picker.state
         else {
@@ -470,6 +534,7 @@ mod tests {
                 sessions,
                 filter,
                 shown,
+                by_id: *by_id,
             },
             *selected,
             80,

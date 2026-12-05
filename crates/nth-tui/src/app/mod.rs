@@ -1175,11 +1175,12 @@ impl App {
                 self.prompt.paste(&text);
                 self.refresh_completion();
             }
-            TermEvent::Paste(text) => {
-                if let Input::Search(picker) = &mut self.input {
-                    picker.insert_str(&text);
-                }
-            }
+            TermEvent::Paste(text) => match &mut self.input {
+                Input::Search(picker) => picker.insert_str(&text),
+                Input::SessionPicker(picker) => picker.insert_str(&text),
+                Input::LlmPicker(picker) => picker.insert_str(&text),
+                _ => {}
+            },
             _ => {}
         }
         let after = (

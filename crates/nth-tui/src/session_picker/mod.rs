@@ -26,6 +26,9 @@ enum State {
         /// The sessions matching the filter, best first, as indices into
         /// `sessions`.
         shown: Vec<usize>,
+        /// Whether the query named `shown` by id, so no character of a
+        /// title or a place is marked as matched.
+        by_id: bool,
         /// The highlighted session, an index into `shown`.
         selected: usize,
     },
@@ -46,6 +49,7 @@ impl SessionPicker {
                 shown: (0..sessions.len()).collect(),
                 sessions,
                 filter: Filter::default(),
+                by_id: false,
                 selected: 0,
             },
             Err(error) => State::Failed(error),
@@ -77,6 +81,16 @@ impl SessionPicker {
         self.refilter(|filter| filter.push(c));
     }
 
+    /// Pasted text, as if typed; line breaks and other control characters
+    /// are dropped, so a copied id with its newline still finds it.
+    pub fn insert_str(&mut self, text: &str) {
+        self.refilter(|filter| {
+            for c in text.chars().filter(|c| !c.is_control()) {
+                filter.push(c);
+            }
+        });
+    }
+
     pub fn backspace(&mut self) {
         self.refilter(Filter::pop);
     }
@@ -94,22 +108,30 @@ impl SessionPicker {
     }
 
     /// Changes the query and matches the sessions again, highlighting the
-    /// best match.
+    /// best match. A query that names sessions by id shows those; anything
+    /// else, an id that names none too, is matched fuzzily.
     fn refilter(&mut self, change: impl FnOnce(&mut Filter)) {
         if let State::Ready {
             sessions,
             filter,
             shown,
+            by_id,
             selected,
         } = &mut self.state
         {
             change(filter);
-            let home = std::env::var("HOME").ok();
-            let haystacks: Vec<String> = sessions
-                .iter()
-                .map(|s| haystack(s, home.as_deref()))
-                .collect();
-            *shown = filter.rank(haystacks.iter().map(String::as_str));
+            let named = named_by_id(sessions, filter.query());
+            *by_id = !named.is_empty();
+            *shown = if *by_id {
+                named
+            } else {
+                let home = std::env::var("HOME").ok();
+                let haystacks: Vec<String> = sessions
+                    .iter()
+                    .map(|s| haystack(s, home.as_deref()))
+                    .collect();
+                filter.rank(haystacks.iter().map(String::as_str))
+            };
             *selected = 0;
         }
     }
@@ -129,6 +151,40 @@ impl SessionPicker {
             _ => None,
         }
     }
+}
+
+/// The fewest hex digits a query needs to be read as the start of an id:
+/// the first group of a hyphenated one. Fewer would catch words and
+/// numbers typed to find a title.
+const ID_PREFIX: usize = 8;
+
+/// The sessions `query` names by id, as indices into `sessions` in their
+/// order: the one whose whole id it is, or else those whose id starts with
+/// it. Empty when it is neither a whole id nor `ID_PREFIX` hex digits or
+/// more (hyphens ignored).
+fn named_by_id(sessions: &[Summary], query: &str) -> Vec<usize> {
+    let query = query.trim();
+    if let Ok(id) = Uuid::try_parse(query) {
+        return positions(sessions, |s| s.id == id);
+    }
+    if !query.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Vec::new();
+    }
+    let digits: String = query
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if digits.len() < ID_PREFIX {
+        return Vec::new();
+    }
+    positions(sessions, |s| s.id.simple().to_string().starts_with(&digits))
+}
+
+fn positions(sessions: &[Summary], wanted: impl Fn(&Summary) -> bool) -> Vec<usize> {
+    (0..sessions.len())
+        .filter(|&i| wanted(&sessions[i]))
+        .collect()
 }
 
 /// What the filter matches a session by: its title, then where it runs.
@@ -185,6 +241,99 @@ pub(crate) mod tests {
         assert!(picker.clear_query());
         assert!(!picker.clear_query());
         assert_eq!(picker.chosen(), Some(ids[0]));
+    }
+
+    fn with_id(title: &str, id: &str) -> Summary {
+        Summary {
+            id: Uuid::parse_str(id).expect("an id"),
+            ..summary(title, 1)
+        }
+    }
+
+    fn typed(sessions: Vec<Summary>, query: &str) -> SessionPicker {
+        let mut picker = SessionPicker::new(Uuid::new_v4());
+        picker.load(Ok(sessions));
+        for c in query.chars() {
+            picker.insert(c);
+        }
+        picker
+    }
+
+    fn shown(picker: &SessionPicker) -> Vec<String> {
+        let State::Ready {
+            sessions, shown, ..
+        } = &picker.state
+        else {
+            panic!("not ready");
+        };
+        shown.iter().map(|&i| sessions[i].title.clone()).collect()
+    }
+
+    const A: &str = "3f2a1b4c-0000-4000-8000-000000000001";
+    const B: &str = "3f2a1b4c-0000-4000-8000-000000000002";
+    const C: &str = "3f2a1b49-0000-4000-8000-000000000003";
+
+    fn listed() -> Vec<Summary> {
+        vec![
+            with_id("alpha", A),
+            with_id("bravo", B),
+            with_id("charlie", C),
+            summary("build 3f2a1b4", 1),
+        ]
+    }
+
+    #[test]
+    fn a_whole_id_finds_its_session_whatever_its_title() {
+        for query in [B.to_string(), B.to_uppercase(), format!("  {B} ")] {
+            let picker = typed(listed(), &query);
+            assert_eq!(shown(&picker), ["bravo"], "{query:?}");
+            assert_eq!(picker.chosen(), Some(Uuid::parse_str(B).unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_pasted_id_with_its_newline_finds_its_session() {
+        let mut picker = typed(listed(), "");
+        picker.insert_str(&format!("{C}\n"));
+        assert_eq!(shown(&picker), ["charlie"]);
+    }
+
+    #[test]
+    fn eight_hex_digits_match_the_start_of_ids_in_listing_order() {
+        for query in ["3f2a1b4c", "3F2A1B4C", "3f2a1b4c-00", "3f2a1b4c00"] {
+            assert_eq!(
+                shown(&typed(listed(), query)),
+                ["alpha", "bravo"],
+                "{query}"
+            );
+        }
+        assert_eq!(shown(&typed(listed(), "3f2a1b49")), ["charlie"]);
+    }
+
+    #[test]
+    fn seven_hex_digits_are_matched_fuzzily() {
+        let picker = typed(listed(), "3f2a1b4");
+        assert_eq!(shown(&picker), ["build 3f2a1b4"]);
+        let State::Ready { by_id, .. } = picker.state else {
+            panic!("not ready");
+        };
+        assert!(!by_id);
+    }
+
+    #[test]
+    fn hex_that_names_no_session_still_finds_titles() {
+        let mut sessions = listed();
+        sessions.push(summary("issue 20261205", 1));
+        assert_eq!(shown(&typed(sessions, "20261205")), ["issue 20261205"]);
+        // A well-formed id that no listed session has is just text.
+        let mut sessions = listed();
+        let unlisted = "00000000-0000-4000-8000-000000000009";
+        sessions.push(summary(&format!("about {unlisted}"), 1));
+        assert_eq!(
+            shown(&typed(sessions, unlisted)),
+            [format!("about {unlisted}")]
+        );
+        assert_eq!(shown(&typed(listed(), "alpha")), ["alpha"]);
     }
 
     #[test]
