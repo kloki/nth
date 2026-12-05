@@ -47,11 +47,14 @@ fn sections() -> Vec<Line<'static>> {
                     "jump focused content to top or bottom",
                 ),
                 ("Mouse wheel", "scroll the pane under the pointer"),
-                (
-                    "Ctrl+Z",
-                    "suspend to the shell; fg brings nth back with the same panel open",
-                ),
             ],
+        ),
+        (
+            "anywhere · available from every input panel",
+            &[(
+                "Ctrl+Z",
+                "suspend to the shell; fg brings nth back with the same panel open",
+            )],
         ),
         (
             "prompt · normal input",

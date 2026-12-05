@@ -276,6 +276,7 @@ async fn a_task_answer_lands_in_the_inbox_it_was_built_with() {
     );
     config.clipboard = |_| Ok(());
     config.opener = |_| Ok(());
+    config.stop = || Ok(());
     let mut app = App::new(config);
 
     send(&mut app, "go");
