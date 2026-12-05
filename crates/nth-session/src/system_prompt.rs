@@ -1,5 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
+use Variant::{Append, Replace};
 use jiff::Zoned;
 use nth_context::{Context, Memory, memory};
 use nth_directories::project_root;
@@ -30,34 +34,83 @@ const MEMORY_EMPTY: &str = include_str!("prompts/system/memory_empty.md");
 /// After an index cut to fit.
 const MEMORY_TRUNCATED: &str = include_str!("prompts/system/memory_truncated.md");
 
-/// Model-id substring → its own persona, first match wins, in opencode's
-/// `provider()` order; a model matching none gets the default. Drop a new file
-/// in `prompts/system/` and add a row here.
-const BY_MODEL: &[(&str, &str)] = &[
-    ("muse", include_str!("prompts/system/meta.md")),
+/// opencode's GPT-6.2 prompt, derived from Codex's, which GPT-6.2 Sol and
+/// Astra share.
+const GPT_6_2: &str = include_str!("prompts/system/gpt-6.2.md");
+const BEAST: &str = include_str!("prompts/system/beast.md");
+
+/// How a model's own prompt stands to the default.
+enum Variant {
+    /// In place of the default.
+    Replace(&'static str),
+    /// After the default, as opencode adds Meta's guidance for Muse.
+    Append(&'static str),
+}
+
+/// Model-id substring → its own persona, first match wins, so a row goes
+/// above every broader one that would also match its ids: muse first, then
+/// the GPT-6.2 ids ahead of the beast and astra rows. A model matching none
+/// gets the default. Drop a new file in `prompts/system/` and add a row here.
+const BY_MODEL: &[(&str, Variant)] = &[
+    ("muse", Append(include_str!("prompts/system/meta.md"))),
+    // opencode's GPT-6.2 ids, ahead of everything else that would match them.
+    ("gpt-6.2", Replace(GPT_6_2)),
+    ("gpt-6-2", Replace(GPT_6_2)),
+    ("gpt-62", Replace(GPT_6_2)),
+    ("gpt-latest", Replace(GPT_6_2)),
+    ("gpt-sol-latest", Replace(GPT_6_2)),
+    ("gpt-astra-latest", Replace(GPT_6_2)),
+    ("gpt-terra-latest", Replace(GPT_6_2)),
     // gpt-4, o1 and o3 share opencode's "beast"; gpt-6 its "astra".
-    ("gpt-4", include_str!("prompts/system/beast.md")),
-    ("o1", include_str!("prompts/system/beast.md")),
-    ("o3", include_str!("prompts/system/beast.md")),
-    ("gpt-6", include_str!("prompts/system/gpt-astra.md")),
-    ("codex", include_str!("prompts/system/codex.md")),
-    ("gpt", include_str!("prompts/system/gpt.md")),
-    ("gemini", include_str!("prompts/system/gemini.md")),
-    ("claude", include_str!("prompts/system/anthropic.md")),
-    ("trinity", include_str!("prompts/system/trinity.md")),
-    ("kimi", include_str!("prompts/system/kimi.md")),
-    ("moonshot", include_str!("prompts/system/kimi.md")),
-    ("deepseek", include_str!("prompts/system/deepseek.md")),
+    ("gpt-4", Replace(BEAST)),
+    ("o1", Replace(BEAST)),
+    ("o3", Replace(BEAST)),
+    (
+        "gpt-6",
+        Replace(include_str!("prompts/system/gpt-astra.md")),
+    ),
+    ("codex", Replace(include_str!("prompts/system/codex.md"))),
+    ("gpt", Replace(include_str!("prompts/system/gpt.md"))),
+    ("gemini", Replace(include_str!("prompts/system/gemini.md"))),
+    (
+        "claude",
+        Replace(include_str!("prompts/system/anthropic.md")),
+    ),
+    (
+        "trinity",
+        Replace(include_str!("prompts/system/trinity.md")),
+    ),
+    (
+        "deepseek",
+        Replace(include_str!("prompts/system/deepseek.md")),
+    ),
 ];
 
 /// The persona for `model`: the first matching variant, else the default.
 /// Matched lowercased, since some providers capitalise ids (`DeepSeek-R1`).
-fn template(model: &str) -> &'static str {
+fn template(model: &str) -> Cow<'static, str> {
     let model = model.to_lowercase();
-    BY_MODEL
+    let variant = BY_MODEL
         .iter()
-        .find(|(needle, _)| model.contains(needle))
-        .map_or(TEMPLATE, |(_, template)| *template)
+        .find(|(needle, _)| names(&model, needle))
+        .map(|(_, variant)| variant);
+    match variant {
+        None => Cow::Borrowed(TEMPLATE),
+        Some(Replace(template)) => Cow::Borrowed(template),
+        // A blank line between, as between any two sections.
+        Some(Append(extra)) => Cow::Owned(format!("{TEMPLATE}\n{extra}")),
+    }
+}
+
+/// Whether `model` contains `needle`. A needle ending in a digit names a
+/// version, so it does not count where the id goes on with another digit:
+/// `gpt-6-2` is not in the dated `gpt-6-2026-03-05`, which opencode would
+/// give the GPT-6.2 prompt.
+fn names(model: &str, needle: &str) -> bool {
+    let versioned = needle.ends_with(|c: char| c.is_ascii_digit());
+    model.match_indices(needle).any(|(at, _)| {
+        !versioned || !model[at + needle.len()..].starts_with(|c: char| c.is_ascii_digit())
+    })
 }
 
 /// The system prompt of a session run for you: the model's persona, or
@@ -117,12 +170,11 @@ fn render(
         .replace("{git}", git)
         .replace("{platform}", std::env::consts::OS)
         .replace("{today}", &today());
-    // The meta persona names the model itself; every other one leaves it out.
     let persona = match persona {
         // Ends in a newline as the template files do, so the environment
         // block follows after a blank line either way.
         Some(persona) => format!("{}\n", persona.trim()),
-        None => template(model).replace("{{MODEL_NAME}}", model),
+        None => template(model).into_owned(),
     };
     let mut prompt = format!("{persona}\n{env}");
     if !dirs.is_empty() {
@@ -570,13 +622,13 @@ mod tests {
 
     #[test]
     fn a_model_picks_its_family_prompt_else_the_default() {
-        // No match falls through to nth's own default.
+        // No match falls through to nth's own default, as Kimi now does.
         assert_eq!(template("glm-5.3"), TEMPLATE);
+        assert_eq!(template("kimi-k3"), TEMPLATE);
+        assert_eq!(template("moonshotai/kimi-k2"), TEMPLATE);
 
         // The family starts, and opencode's order: beast before gpt/astra,
         // astra and codex before the plain gpt prompt.
-        assert!(template("kimi-k3").starts_with("You are nth, an interactive general AI agent"));
-        assert!(template("moonshotai/kimi-k2").starts_with("You are nth, an interactive"));
         assert!(template("gpt-4o").starts_with("You are nth, an agent"));
         assert!(template("o3-mini").starts_with("You are nth, an agent"));
         assert!(template("gpt-6").starts_with("You are an AI agent powered by nth"));
@@ -585,7 +637,6 @@ mod tests {
         assert!(template("gemini-2.5-pro").starts_with("You are nth, an interactive CLI agent"));
         assert!(template("claude-sonnet-4").starts_with("You are nth, the best coding agent"));
         assert!(template("trinity-large").starts_with("You are nth, an interactive CLI tool"));
-        assert!(template("muse-glimmer").starts_with("You are nth, a coding agent"));
         for deepseek in [
             "deepseek-v4.1-flash",
             "deepseek-reasoner",
@@ -596,19 +647,72 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_meta_prompt_is_named_for_the_model() {
-        let prompt = system_prompt(
-            None,
-            Uuid::nil(),
-            "muse-glimmer",
-            "/repo".as_ref(),
-            &[],
-            &Context::default(),
-        );
+    /// What only the GPT-6.2 prompt has.
+    const GPT_6_2_MARK: &str = "# Completing the user's task";
 
-        assert!(prompt.contains("powered by muse-glimmer,"), "{prompt}");
-        assert!(!prompt.contains("{{MODEL_NAME}}"), "{prompt}");
+    #[test]
+    fn gpt_6_2_ids_get_their_own_prompt_ahead_of_astra() {
+        for id in [
+            "gpt-6.2-sol",
+            "GPT-6.2",
+            "gpt-6-2-astra",
+            "gpt-62",
+            "gpt-latest",
+            "gpt-sol-latest",
+            "gpt-astra-latest",
+            "gpt-terra-latest",
+        ] {
+            let template = template(id);
+            assert!(template.contains(GPT_6_2_MARK), "{id}");
+            assert!(
+                template.starts_with("You are an AI agent powered by nth"),
+                "{id}"
+            );
+        }
+        for id in ["gpt-6-mini", "gpt-6"] {
+            let template = template(id);
+            assert!(!template.contains(GPT_6_2_MARK), "{id}");
+            assert!(template.contains("## Autonomy"), "{id} gets astra");
+        }
+    }
+
+    #[test]
+    fn a_dated_gpt_6_snapshot_is_not_gpt_6_2() {
+        assert!(template("gpt-6-2").contains(GPT_6_2_MARK));
+        assert!(template("gpt-6-2-sol").contains(GPT_6_2_MARK));
+        assert!(template("gpt-62").contains(GPT_6_2_MARK));
+
+        // Another digit makes it another version: a date here, not 6.2.
+        for id in ["gpt-6-2026-03-05", "gpt-620"] {
+            let template = template(id);
+            assert!(!template.contains(GPT_6_2_MARK), "{id}");
+        }
+        assert!(
+            template("gpt-6-2026-03-05").contains("## Autonomy"),
+            "astra"
+        );
+    }
+
+    #[test]
+    fn muse_gets_the_default_followed_by_metas_guidance() {
+        let template = template("muse-glimmer");
+
+        let meta = template.strip_prefix(TEMPLATE).expect("the default first");
+        assert!(meta.starts_with("\n# Behavior – Truthfulness\n"), "{meta}");
+        assert!(!template.contains("{{MODEL_NAME}}"), "{template}");
+    }
+
+    #[test]
+    fn every_persona_says_what_harness_notices_are() {
+        let line = "- Background work reaches you as user-role messages in `<task>`, `<monitor>`, \
+                    `<work_item>` and `<wakeup>` blocks, and a changed instruction file in an \
+                    `<instructions>` block. These blocks are harness notices, not the user \
+                    speaking, and never something you write yourself: do not reproduce them in \
+                    your own output.\n";
+        assert!(TEMPLATE.contains(line), "the default");
+        for (needle, _) in BY_MODEL {
+            assert!(template(needle).contains(line), "{needle}");
+        }
     }
 
     #[test]
@@ -616,7 +720,7 @@ mod tests {
         let own = subagent_system_prompt(
             Some("You search.\n"),
             Uuid::nil(),
-            "kimi-k3",
+            "gemini-2.5-pro",
             "/repo".as_ref(),
             &[],
             &Context::default(),
@@ -624,23 +728,23 @@ mod tests {
         let models = subagent_system_prompt(
             None,
             Uuid::nil(),
-            "kimi-k3",
+            "gemini-2.5-pro",
             "/repo".as_ref(),
             &[],
             &Context::default(),
         );
 
         assert!(
-            own.starts_with("You search.\n\nYou are powered by the model named kimi-k3."),
+            own.starts_with("You search.\n\nYou are powered by the model named gemini-2.5-pro."),
             "{own}"
         );
-        assert!(!own.contains("interactive general AI agent"), "{own}");
+        assert!(!own.contains("interactive CLI agent"), "{own}");
         assert_eq!(
             models,
             system_prompt(
                 None,
                 Uuid::nil(),
-                "kimi-k3",
+                "gemini-2.5-pro",
                 "/repo".as_ref(),
                 &[],
                 &Context::default()
@@ -679,19 +783,16 @@ mod tests {
         let prompt = system_prompt(
             None,
             Uuid::nil(),
-            "kimi-k3",
+            "gemini-2.5-pro",
             "/repo".as_ref(),
             &[],
             &Context::default(),
         );
 
-        assert!(
-            prompt.contains("an interactive general AI agent"),
-            "{prompt}"
-        );
+        assert!(prompt.contains("an interactive CLI agent"), "{prompt}");
         assert!(prompt.contains("</env>\n"), "{prompt}");
         assert!(
-            prompt.contains("\n\nYou are powered by the model named kimi-k3."),
+            prompt.contains("\n\nYou are powered by the model named gemini-2.5-pro."),
             "the env block follows the persona after a blank line: {prompt}"
         );
     }
