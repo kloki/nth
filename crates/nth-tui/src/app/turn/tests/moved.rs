@@ -13,6 +13,7 @@ async fn a_turn_that_moved_the_session_moves_the_app() {
     app.end_turn(Ended {
         session,
         result: Ok(()),
+        taken_back: false,
         saved: Ok(()),
         acknowledged: Ok(()),
         ran: Ran::Turn,

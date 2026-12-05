@@ -56,6 +56,13 @@ pub enum Error {
     TooManySteps(usize),
     #[error("interrupted")]
     Interrupted,
+    /// Interrupted before anything of an answer came back: no text, and
+    /// no tool call that ran. `Session::prompt` returns it only for a
+    /// main session's prompt with text of yours, which
+    /// `Session::take_back` can then take out of the history; it reports
+    /// [`Error::Interrupted`] otherwise.
+    #[error("interrupted before the model answered")]
+    Unanswered,
     /// A reply with neither text nor tool calls: a content filter, a
     /// reasoning-only reply, or a stream that ended at once. Reported
     /// rather than passed off as an answer, which a subagent's parent
@@ -161,7 +168,9 @@ impl Turn<'_> {
     ///
     /// Cancelling `cancel` ends the turn with [`Error::Interrupted`], leaving
     /// `messages` valid to continue from: partial text is kept, and every
-    /// tool call has a result. The last reply's usage is written back
+    /// tool call has a result. Cancelled during its first reply, before
+    /// any text and without a compaction, it ends with
+    /// [`Error::Unanswered`] instead. The last reply's usage is written back
     /// whatever the outcome, so even a failed or interrupted turn leaves
     /// the session knowing how full its window was.
     pub async fn run(mut self) -> Result<(), Error> {
@@ -243,6 +252,9 @@ impl Turn<'_> {
         let mut replayed = false;
         // Cut replies continued since the last reply that was not cut.
         let mut continued = 0;
+        // A compaction rewrote the history around the prompt, so it is no
+        // longer the prompt alone that a take-back would remove.
+        let mut compacted = false;
         while step < max_steps {
             // A conversation that reached the usable window is compacted
             // before another request is sent — including one a resumed
@@ -250,6 +262,7 @@ impl Turn<'_> {
             // the window stops the turn rather than summarizing every step.
             if self.compaction_due(*last_usage) {
                 self.publish_preview(Phase::CompactionRequired, false, *last_usage);
+                compacted = true;
                 if !self.compact().await? {
                     return Err(Error::TooBigToCompact);
                 }
@@ -264,10 +277,16 @@ impl Turn<'_> {
             let Streamed { reply, cut } = match self.stream_step(last, &specs, last_usage).await {
                 Ok(streamed) => streamed,
                 Err(Stop::Cancelled(partial)) => {
+                    // Reasoning is not an answer, as opencode has it; the
+                    // calls of an unfinished reply never ran and are gone.
+                    let unanswered = step == 0 && !compacted && partial.text.trim().is_empty();
                     if !partial.text.is_empty() || !partial.reasoning.is_empty() {
                         self.messages.push(Message::Assistant(partial));
                     }
-                    return Err(Error::Interrupted);
+                    return Err(match unanswered {
+                        true => Error::Unanswered,
+                        false => Error::Interrupted,
+                    });
                 }
                 Err(Stop::Failed(error)) => {
                     // The provider refused the conversation as too long:
@@ -275,6 +294,7 @@ impl Turn<'_> {
                     // checkpoint: the summary, and the newest messages that
                     // fit as text.
                     if error.downcast_ref::<ContextOverflow>().is_some() {
+                        compacted = true;
                         if replayed || !self.compact().await? {
                             return Err(Error::TooBigToCompact);
                         }

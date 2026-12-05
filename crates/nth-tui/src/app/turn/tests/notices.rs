@@ -89,12 +89,46 @@ async fn after_esc_notices_wait_for_the_next_prompt() {
     assert!(!app.is_busy(), "you stopped the agent");
 
     send(&mut app, "fix it");
+    until_answered(&mut app).await;
     app.on_key(KeyEvent::from(KeyCode::Esc));
     end(&mut app).await;
-    // The interrupted "go" was never answered, so the next prompt joins
-    // it rather than following it as a second user message.
-    assert_eq!(sent(&app), [format!("go\n\n{NOTICE}\n\nfix it")]);
+    assert_eq!(
+        sent(&app),
+        ["go".to_string(), format!("{NOTICE}\n\nfix it")]
+    );
     assert_eq!(last_user(&app), Some("fix it"));
+}
+
+#[tokio::test]
+async fn a_prompt_given_back_leaves_its_notices_for_the_next() {
+    let (mut app, _) = busy_app().await;
+    app.monitors.set_log_dir("/tmp/logs".into());
+    app.on_key(KeyEvent::from(KeyCode::Esc));
+    end(&mut app).await;
+    monitor_says(&mut app, "build failed").await;
+
+    // Esc before the turn's task even ran: nothing came back.
+    send(&mut app, "fix it");
+    app.on_key(KeyEvent::from(KeyCode::Esc));
+    end(&mut app).await;
+
+    assert_eq!(app.prompt.text(), "fix it");
+    assert_eq!(sent(&app), ["go", NOTICE], "the notice stays");
+    assert!(matches!(
+        app.chat.transcript.entries().last(),
+        Some(Entry::Notice(_))
+    ));
+    assert_eq!(last_user(&app), Some("go"), "the prompt's row went");
+
+    app.submit();
+    until_answered(&mut app).await;
+    app.on_key(KeyEvent::from(KeyCode::Esc));
+    end(&mut app).await;
+    assert_eq!(
+        sent(&app),
+        ["go".to_string(), format!("{NOTICE}\n\nfix it")],
+        "as if it had gone the first time"
+    );
 }
 
 #[tokio::test]

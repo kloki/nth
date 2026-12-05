@@ -129,6 +129,7 @@ impl App {
         if !self.turn.is_running() {
             return false;
         }
+        self.keep_prompt();
         self.turn.cancel();
         match tokio::time::timeout(TURN_EXIT_WAIT, self.turn.join()).await {
             Ok(Ok(ended)) => {

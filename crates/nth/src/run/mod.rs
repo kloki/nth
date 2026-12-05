@@ -126,7 +126,9 @@ pub async fn run(
         let (turn, printer) = worked?;
         let (icon, outcome) = match &turn {
             Ok(()) => (icons().ok.green().bold().to_string(), None),
-            Err(nth_session::Error::Interrupted) => (
+            // Nothing here gives a prompt back, so an unanswered one
+            // stays in the saved session for `nth -c` to continue.
+            Err(nth_session::Error::Interrupted | nth_session::Error::Unanswered) => (
                 icons().warn.yellow().bold().to_string(),
                 Some("interrupted"),
             ),
@@ -428,6 +430,60 @@ mod tests {
         assert_eq!(
             saved.messages.last(),
             Some(&Message::tool_failed("1", INTERRUPTED))
+        );
+    }
+
+    /// Presses ctrl+c, as far as the run can tell, as the request goes
+    /// out, then never answers.
+    struct Unanswering(CancellationToken);
+
+    impl Provider for Unanswering {
+        fn models(&self) -> BoxFuture<'_, Result<Listing, BoxError>> {
+            async { Ok(Listing::default()) }.boxed()
+        }
+
+        fn stream<'a>(
+            &'a self,
+            _: Request<'a>,
+        ) -> BoxFuture<'a, Result<BoxStream<'static, Result<StreamEvent, BoxError>>, BoxError>>
+        {
+            self.0.cancel();
+            async { Ok(stream::pending().boxed()) }.boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_interrupted_before_the_answer_keeps_its_prompt() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sessions = dir.path().join("sessions");
+        let mut session = Session::new("unanswering", dir.path().to_path_buf());
+        let interrupt = Interrupt::default();
+        let provider = Unanswering(interrupt.cancel.clone());
+        let subagents = Subagents::default();
+
+        let worked = work(
+            &mut session,
+            "wait".into(),
+            &provider,
+            &[],
+            &subagents,
+            Ok(Store::at(&sessions)),
+            &interrupt,
+        );
+        let (turn, _) = tokio::time::timeout(Duration::from_secs(10), worked)
+            .await
+            .expect("the interrupted turn ends")
+            .expect("the printer ends");
+
+        assert!(matches!(turn, Err(nth_session::Error::Unanswered)));
+        let saved = Store::at(&sessions)
+            .load(session.id)
+            .await
+            .expect("the session was saved");
+        assert!(
+            matches!(saved.messages.last(), Some(Message::User(text)) if text.contains("wait")),
+            "`nth -c` continues it: {:?}",
+            saved.messages
         );
     }
 

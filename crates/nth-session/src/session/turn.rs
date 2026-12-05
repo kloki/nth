@@ -25,16 +25,19 @@ use crate::{
 impl Session {
     /// Adds a user message and runs the turn it starts, until it ends or
     /// `cancel` interrupts it. Tools reach you through `front_end`.
+    /// Interrupted before the model answered, a main session's prompt
+    /// with text ends with [`Error::Unanswered`], its message still in the
+    /// history until [`Session::take_back`] takes it out.
     pub async fn prompt(
         &mut self,
-        text: impl Into<String>,
+        prompt: impl Into<Prompt>,
         provider: &dyn Provider,
         tools: &[Arc<dyn Tool>],
         front_end: &FrontEnd,
         events: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
-        let mut text = text.into();
+        let Prompt { mut text, notices } = prompt.into();
         // Plan mode names the source folder the model may write review
         // documents in, so it is made ready; otherwise Curios waits for its
         // tools.
@@ -49,7 +52,7 @@ impl Session {
             text.push_str(&mention);
         }
         self.prepared_turn(
-            TurnInput::Prompt(text),
+            TurnInput::Prompt { text, notices },
             provider,
             tools,
             front_end,
@@ -57,6 +60,29 @@ impl Session {
             cancel,
         )
         .await
+    }
+
+    /// Takes the prompt of the last turn back out of the history, when
+    /// that turn ended with [`Error::Unanswered`] and nothing has changed
+    /// the history since: the history is as it was before the prompt,
+    /// except that the notices which went with it stay, for the next one
+    /// to join. Whether it did.
+    pub fn take_back(&mut self) -> bool {
+        let Some(undo) = self.unanswered.take() else {
+            return false;
+        };
+        if self.messages.len() != undo.end || self.messages.get(undo.user) != Some(&undo.said) {
+            return false;
+        }
+        self.messages.truncate(undo.user);
+        self.messages.extend(undo.joined.map(Message::User));
+        self.last_turn_mode = undo.last_turn_mode;
+        self.last_turn_agent = undo.last_turn_agent;
+        let given = undo.given.unwrap_or_default();
+        if !undo.notices.is_empty() || !given.is_empty() {
+            self.push_user(undo.notices, given);
+        }
+        true
     }
 
     /// Shared turn preparation for ordinary prompts and typed review feedback.
@@ -70,16 +96,30 @@ impl Session {
         events: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
+        // Only the last turn's prompt can be taken back.
+        self.unanswered = None;
         // Feedback arrives already taken, by `deliver_curios`, which readied
         // the state before taking it.
-        if matches!(input, TurnInput::Prompt(_)) {
+        if matches!(input, TurnInput::Prompt { .. }) {
             self.ready_state().await?;
         }
         // Notices lead the message, as `split_notices` reads them; feedback
         // is notices alone, with only the reminders after it.
-        let (curios, mut text) = match input {
-            TurnInput::Prompt(text) => (self.take_curios(front_end, events, cancel).await, text),
-            TurnInput::Feedback(notices) => (Some(notices), String::new()),
+        let (curios, text, given) = match input {
+            TurnInput::Prompt { text, notices } => (
+                self.take_curios(front_end, events, cancel).await,
+                text,
+                notices,
+            ),
+            TurnInput::Feedback(notices) => (Some(notices), String::new(), None),
+        };
+        // Only what you typed is worth giving back; a wake for notices
+        // alone and a subagent's prompt are nobody's to reword.
+        let yours = !self.subagent && !text.is_empty();
+        let mut text = match &given {
+            Some(given) if text.is_empty() => given.clone(),
+            Some(given) => format!("{given}\n\n{text}"),
+            None => text,
         };
         let agent = self.primary().map(|agent| agent.name.clone());
         let approver = match front_end.asker.reaches_someone() {
@@ -97,13 +137,21 @@ impl Session {
             emit(events, cancel, Event::Notice(changed.clone())).await;
         }
         let notices = [changed, curios].into_iter().flatten().collect::<Vec<_>>();
-        self.last_turn_mode = match agent {
-            Some(_) => None,
-            None => Some(self.mode),
-        };
-        self.last_turn_agent = agent;
+        let last_turn_mode = std::mem::replace(
+            &mut self.last_turn_mode,
+            match agent {
+                Some(_) => None,
+                None => Some(self.mode),
+            },
+        );
+        let last_turn_agent = std::mem::replace(&mut self.last_turn_agent, agent);
         self.refresh_system_prompt();
-        self.push_user(notices, text);
+        let joined = match self.messages.last() {
+            Some(Message::User(previous)) => Some(previous.clone()),
+            _ => None,
+        };
+        self.push_user(notices.clone(), text);
+        let user = self.messages.len() - 1;
         // The model resumes here, so a wakeup it scheduled earlier has done
         // its job; one it schedules during this turn comes after.
         if !self.subagent {
@@ -130,7 +178,23 @@ impl Session {
         if let Some(cwd) = ctx.workdir.moved_to() {
             self.set_cwd(cwd, ctx.workdir.origin());
         }
-        result
+        match (result, self.messages.get(user)) {
+            (Err(Error::Unanswered), Some(said)) if yours => {
+                self.unanswered = Some(Unanswered {
+                    user,
+                    end: self.messages.len(),
+                    said: said.clone(),
+                    joined,
+                    notices,
+                    given,
+                    last_turn_mode,
+                    last_turn_agent,
+                });
+                Err(Error::Unanswered)
+            }
+            (Err(Error::Unanswered), _) => Err(Error::Interrupted),
+            (result, _) => result,
+        }
     }
 
     /// Adds what you said, its notices in front, as the next user message.
@@ -359,9 +423,59 @@ impl Session {
     }
 }
 
+/// What you said to start a turn: what you typed, and what a front-end
+/// took from the inbox to go in front of it, rendered.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Prompt {
+    pub text: String,
+    /// Stays in the history when the prompt is taken back, for the model
+    /// to get with the next one.
+    pub notices: Option<String>,
+}
+
+impl From<String> for Prompt {
+    fn from(text: String) -> Self {
+        Prompt {
+            text,
+            notices: None,
+        }
+    }
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
+}
+
+/// How to undo the prompt of a turn that ended unanswered: the history
+/// and the reminder state as they were before it, checked against the
+/// history as the turn left it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Unanswered {
+    /// Where the prompt's user message is.
+    user: usize,
+    /// How long the history was when the turn ended.
+    end: usize,
+    /// The user message as the turn left it.
+    said: Message,
+    /// The unanswered message of a failed turn the prompt joined, as it
+    /// was before.
+    joined: Option<String>,
+    /// The session's own notices that led the message.
+    notices: Vec<String>,
+    /// The front-end's notices that went in front of what you typed.
+    given: Option<String>,
+    last_turn_mode: Option<Mode>,
+    last_turn_agent: Option<String>,
+}
+
 /// Typed feedback keeps its own history entry after an unanswered prompt.
 pub(crate) enum TurnInput {
-    Prompt(String),
+    Prompt {
+        text: String,
+        notices: Option<String>,
+    },
     /// Curio notices, already recorded.
     Feedback(String),
 }
@@ -1015,6 +1129,208 @@ mod tests {
             [Message::User(_), Message::Assistant(_)]
         ));
         assert_eq!(session.title().as_deref(), Some("first"));
+    }
+
+    /// Runs `prompt` on `session` against `provider`, cancelled once
+    /// `until` is among its events, or at once without one.
+    async fn interrupted(
+        session: &mut Session,
+        prompt: impl Into<Prompt>,
+        provider: &dyn Provider,
+        until: Option<fn(&Event) -> bool>,
+    ) -> Result<(), Error> {
+        let (tx, mut rx) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let front_end = FrontEnd::default();
+        let Some(until) = until else {
+            cancel.cancel();
+            return session
+                .prompt(prompt, provider, &[], &front_end, &tx, &cancel)
+                .await;
+        };
+        let turn = session.prompt(prompt, provider, &[], &front_end, &tx, &cancel);
+        let stop = async {
+            while let Some(event) = rx.recv().await {
+                if until(&event) {
+                    cancel.cancel();
+                    return;
+                }
+            }
+        };
+        tokio::join!(turn, stop).0
+    }
+
+    fn answer(text: &str) -> Message {
+        Message::Assistant(AssistantMessage {
+            text: text.into(),
+            ..AssistantMessage::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_prompt_interrupted_before_the_answer_can_be_taken_back() {
+        use crate::agent_loop::tests::{Reply, Scripted};
+
+        let mut session = Session::new("glm-5.3", "/repo".into());
+        send(&mut session, "first").await;
+        let before = session.messages.clone();
+        let thinking = Scripted::always(Reply::Hangs(vec![StreamEvent::ReasoningDelta(
+            "hmm".into(),
+        )]));
+
+        let result = interrupted(
+            &mut session,
+            "go",
+            &thinking,
+            Some(|event| matches!(event, Event::ReasoningDelta(_))),
+        )
+        .await;
+
+        assert!(matches!(result, Err(Error::Unanswered)), "{result:?}");
+        assert_eq!(
+            session.messages.len(),
+            before.len() + 2,
+            "the prompt and its thinking stay until taken back"
+        );
+        assert!(session.take_back());
+        assert_eq!(session.messages, before, "as if never sent");
+        assert!(!session.take_back(), "once");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_interrupted_after_text_stays_answered() {
+        use crate::agent_loop::tests::{Reply, Scripted};
+
+        let mut session = Session::new("glm-5.3", "/repo".into());
+        let started = Scripted::always(Reply::Hangs(vec![StreamEvent::TextDelta("on it".into())]));
+
+        let result = interrupted(
+            &mut session,
+            "go",
+            &started,
+            Some(|event| matches!(event, Event::TextDelta(_))),
+        )
+        .await;
+
+        assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+        assert!(!session.take_back());
+        assert_eq!(
+            session.messages[1..],
+            [Message::User("go".into()), answer("on it")]
+        );
+    }
+
+    #[tokio::test]
+    async fn taking_a_prompt_back_leaves_its_notices_and_the_one_it_joined() {
+        use crate::agent_loop::tests::{Failure, Reply, Scripted};
+
+        let mut session = Session::new("glm-5.3", "/repo".into());
+        let (tx, _rx) = mpsc::channel(64);
+        let failed = session
+            .prompt(
+                "first",
+                &Scripted::always(Reply::Refused(Failure::Down)),
+                &[],
+                &FrontEnd::default(),
+                &tx,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(failed, Err(Error::Provider(_))));
+
+        let prompt = Prompt {
+            text: "second".into(),
+            notices: Some("<monitor>built</monitor>".into()),
+        };
+        let result = interrupted(
+            &mut session,
+            prompt,
+            &Scripted::always(Reply::Hangs(Vec::new())),
+            None,
+        )
+        .await;
+
+        assert!(matches!(result, Err(Error::Unanswered)), "{result:?}");
+        assert!(session.take_back());
+        assert_eq!(
+            session.messages[1..],
+            [Message::User("first\n\n<monitor>built</monitor>".into())]
+        );
+        assert_eq!(
+            send(&mut session, "second").await,
+            "first\n\n<monitor>built</monitor>\n\nsecond",
+            "the next prompt joins what is left"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_your_own_prompt_can_be_taken_back() {
+        use crate::agent_loop::tests::{Reply, Scripted};
+
+        let mut subagent = Session::new("glm-5.3", "/repo".into()).as_subagent(None);
+        let result = interrupted(
+            &mut subagent,
+            "go",
+            &Scripted::always(Reply::Hangs(Vec::new())),
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+        assert!(!subagent.take_back());
+
+        let mut session = Session::new("glm-5.3", "/repo".into());
+        let wake = Prompt {
+            text: String::new(),
+            notices: Some("<monitor>built</monitor>".into()),
+        };
+        let result = interrupted(
+            &mut session,
+            wake,
+            &Scripted::always(Reply::Hangs(Vec::new())),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(Error::Interrupted)),
+            "nobody typed a wake: {result:?}"
+        );
+        assert!(!session.take_back());
+    }
+
+    #[tokio::test]
+    async fn a_compaction_in_the_turn_keeps_the_prompt() {
+        use crate::agent_loop::tests::{Reply, Scripted};
+
+        let mut session = Session::new("glm-5.3", "/repo".into());
+        session.env.compaction = crate::Compaction {
+            auto: true,
+            reserved: 0,
+            preserve: 40,
+        };
+        session.set_limits(Some(10_000), Some(2_000));
+        session.last_usage = Some(Usage {
+            input: 9_000,
+            ..Usage::default()
+        });
+        session
+            .messages
+            .push(Message::User("first question".into()));
+        session.messages.push(answer(&"x".repeat(400)));
+        let mut provider = Scripted::script(vec![Reply::Events(vec![StreamEvent::TextDelta(
+            "# Objective\nship it".into(),
+        )])]);
+        provider.then = Some(Reply::Hangs(Vec::new()));
+
+        let result = interrupted(
+            &mut session,
+            "go",
+            &provider,
+            Some(|event| matches!(event, Event::Compacted { .. })),
+        )
+        .await;
+
+        assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+        assert!(!session.take_back());
     }
 
     #[tokio::test]

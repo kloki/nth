@@ -191,7 +191,8 @@ fn failure(e: &anyhow::Error) -> ExitCode {
     if e.is::<worktree::CleanupFailed>() {
         return ExitCode::FAILURE;
     }
-    if let Some(nth_session::Error::Interrupted) = e.downcast_ref() {
+    if let Some(nth_session::Error::Interrupted | nth_session::Error::Unanswered) = e.downcast_ref()
+    {
         return ExitCode::from(130);
     }
     eprintln!("{} {:#}", icons().fail.red().bold(), e.red());
@@ -275,6 +276,8 @@ mod tests {
     fn an_interrupted_run_exits_130_and_other_failures_1() {
         let interrupted = anyhow::Error::from(nth_session::Error::Interrupted);
         assert_eq!(failure(&interrupted), ExitCode::from(130));
+        let unanswered = anyhow::Error::from(nth_session::Error::Unanswered);
+        assert_eq!(failure(&unanswered), ExitCode::from(130));
         assert_eq!(failure(&anyhow::anyhow!("boom")), ExitCode::FAILURE);
     }
 

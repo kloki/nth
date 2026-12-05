@@ -3,13 +3,16 @@
 
 use std::{
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use nth_notify::Event;
 use nth_protocol::{Asker, Llm, ModelSettings, Screen};
-use nth_session::{FrontEnd, Session, Store, Subagents, TurnEnv, plan, store};
+use nth_session::{FrontEnd, Prompt, Session, Store, Subagents, TurnEnv, plan, store};
 pub use queue::Queued;
 use queue::{AfterTurn, Sent, Stop, Unqueued};
 use tokio::task::JoinError;
@@ -20,12 +23,24 @@ use crate::{command::Command, status};
 mod queue;
 pub(crate) use queue::TurnQueue;
 
-/// What a turn task hands back: the session, how its turn ended, and
-/// whether saving it afterwards, and then acknowledging the Curios
-/// feedback it recorded, worked.
+/// The status bar's word for a prompt an Esc took back.
+const TAKEN_BACK: &str = "prompt returned to the input";
+
+/// Whether `error` is the user stopping the turn, rather than it failing.
+pub(crate) fn is_interrupt(error: &nth_session::Error) -> bool {
+    matches!(
+        error,
+        nth_session::Error::Interrupted | nth_session::Error::Unanswered
+    )
+}
+
+/// What a turn task hands back: the session, how its turn ended, whether
+/// it took its prompt back, and whether saving it afterwards, and then
+/// acknowledging the Curios feedback it recorded, worked.
 pub(super) struct Ended {
     session: Session,
     result: Result<(), nth_session::Error>,
+    taken_back: bool,
     saved: Result<(), store::Error>,
     acknowledged: nth_curios::Result<()>,
     ran: Ran,
@@ -36,6 +51,16 @@ impl Ended {
     pub(super) fn save_error(&self) -> Option<&store::Error> {
         self.saved.as_ref().err()
     }
+}
+
+/// The prompt you typed that started the running turn, as the chat shows
+/// it, the chat's length before its row, and whether the turn task may
+/// still take it back.
+#[derive(Debug)]
+pub(super) struct Yours {
+    text: String,
+    row: usize,
+    give_back: Arc<AtomicBool>,
 }
 
 /// What a turn task ran.
@@ -59,14 +84,21 @@ impl Ran {
 
 /// The tail of every turn task: subagents that finished while it ran
 /// spent on its behalf, and the session is saved however the run ended,
-/// interrupted included, since it is always valid to continue from.
+/// interrupted included, since it is always valid to continue from. A
+/// prompt you typed that the model never answered is taken back out of
+/// the history first, while `give_back` still says so, so `nth -c` never
+/// sends it again.
 async fn ended(
     mut session: Session,
     result: Result<(), nth_session::Error>,
+    give_back: Option<&AtomicBool>,
     subagents: Subagents,
     store: Option<Arc<Store>>,
     ran: Ran,
 ) -> Ended {
+    let taken_back = give_back.is_some_and(|give_back| give_back.load(Ordering::SeqCst))
+        && matches!(result, Err(nth_session::Error::Unanswered))
+        && session.take_back();
     session.usage.extend(subagents.take_spent());
     let saved = match &store {
         Some(store) => store.save(&session).await,
@@ -80,6 +112,7 @@ async fn ended(
     Ended {
         session,
         result,
+        taken_back,
         saved,
         acknowledged,
         ran,
@@ -165,11 +198,14 @@ impl App {
         match next {
             Queued::Prompt(text) => self.start_turn(text),
             Queued::Shell(command) => self.start_shell(command),
-            Queued::Approve(instructions) => self.start_turn(self.plan.approval(&instructions)),
-            Queued::Compact => self.start_compact(),
-            Queued::PlanEdits { original, edited } => {
-                self.start_turn(plan::edits::render(self.plan.path(), &original, &edited))
+            Queued::Approve(instructions) => {
+                self.begin_turn(self.plan.approval(&instructions), false)
             }
+            Queued::Compact => self.start_compact(),
+            Queued::PlanEdits { original, edited } => self.begin_turn(
+                plan::edits::render(self.plan.path(), &original, &edited),
+                false,
+            ),
         }
     }
 
@@ -204,7 +240,7 @@ impl App {
                 let result = session
                     .shell(command, shell.as_ref(), &front_end, &events, &token)
                     .await;
-                ended(session, result, subagents, store, Ran::Shell).await
+                ended(session, result, None, subagents, store, Ran::Shell).await
             })
         });
     }
@@ -246,7 +282,7 @@ impl App {
                 let result = session
                     .compact(provider.as_ref(), &tools, &front_end, &events, &token)
                     .await;
-                ended(session, result, subagents, store, Ran::Compact).await
+                ended(session, result, None, subagents, store, Ran::Compact).await
             })
         });
     }
@@ -254,6 +290,13 @@ impl App {
     /// Starts a turn with `text` after what monitors said since the last
     /// turn; `text` is empty when only the monitors have something to say.
     pub(super) fn start_turn(&mut self, text: String) {
+        self.begin_turn(text, true);
+    }
+
+    /// [`App::start_turn`], with `typed` false for text nth wrote for the
+    /// model (the plan's approval, plan edits), which never goes back into
+    /// the prompt.
+    fn begin_turn(&mut self, text: String, typed: bool) {
         if self.session.is_none() || (text.is_empty() && !self.inbox.wakes()) {
             return;
         }
@@ -309,6 +352,13 @@ impl App {
         if let Some(notices) = &notices {
             self.chat.transcript.push_user(notices.clone());
         }
+        // A skill is filled in from what you typed, maybe running
+        // commands; sending it again would run them again.
+        self.yours = (typed && skill.is_none() && !text.is_empty()).then(|| Yours {
+            text: text.clone(),
+            row: self.chat.transcript.len(),
+            give_back: Arc::new(AtomicBool::new(true)),
+        });
         if !text.is_empty() {
             self.chat.transcript.push_user(text.clone());
         }
@@ -322,6 +372,7 @@ impl App {
         let store = self.store.clone();
         let subagents = self.subagents.clone();
         let front_end = self.front_end();
+        let give_back = self.yours.as_ref().map(|yours| yours.give_back.clone());
         self.context_turn_starting();
         self.turn.start(|token| {
             tokio::spawn(async move {
@@ -332,25 +383,31 @@ impl App {
                         .map_err(nth_session::Error::Skill),
                     None => Ok(text),
                 };
-                let text = text.map(|text| match notices {
-                    Some(notices) if text.is_empty() => notices,
-                    Some(notices) => format!("{notices}\n\n{text}"),
-                    None => text,
-                });
                 let result = match text {
-                    Ok(text) if text.is_empty() => {
+                    Ok(text) if text.is_empty() && notices.is_none() => {
                         session
                             .deliver_curios(provider.as_ref(), &tools, &front_end, &events, &token)
                             .await
                     }
+                    // The notices go separately, so taking the prompt back
+                    // leaves them for the model.
                     Ok(text) => {
+                        let prompt = Prompt { text, notices };
                         session
-                            .prompt(text, provider.as_ref(), &tools, &front_end, &events, &token)
+                            .prompt(
+                                prompt,
+                                provider.as_ref(),
+                                &tools,
+                                &front_end,
+                                &events,
+                                &token,
+                            )
                             .await
                     }
                     Err(e) => Err(e),
                 };
-                ended(session, result, subagents, store, Ran::Turn).await
+                let give_back = give_back.as_deref();
+                ended(session, result, give_back, subagents, store, Ran::Turn).await
             })
         });
     }
@@ -452,11 +509,20 @@ impl App {
         }
     }
 
+    /// Quitting stops the turn as Esc does, but leaves no input to give
+    /// its prompt back to, so the session keeps it for `nth -c`.
+    pub(super) fn keep_prompt(&self) {
+        if let Some(yours) = &self.yours {
+            yours.give_back.store(false, Ordering::SeqCst);
+        }
+    }
+
     pub(super) fn end_turn(
         &mut self,
         Ended {
             session,
             result,
+            taken_back,
             saved,
             acknowledged,
             ran,
@@ -476,18 +542,29 @@ impl App {
             self.wakeup.clear();
             self.inbox.discard_wakeup();
         }
+        // Stopped before the model answered: you likely meant to reword
+        // it, so the turn took it out of the history, and it leaves the
+        // chat for the prompt.
+        let taken_back = self.yours.take().filter(|_| taken_back);
         let transcript = &mut self.chat.transcript;
         let error = match &result {
-            Err(nth_session::Error::Interrupted) | Ok(()) => None,
+            Err(e) if is_interrupt(e) => None,
+            Ok(()) => None,
             Err(e) => Some(e.to_string()),
         };
         self.last_turn = match &result {
             Ok(()) if ending.went_well => TabState::Done,
-            Ok(()) | Err(nth_session::Error::Interrupted) => TabState::Idle,
+            Ok(()) => TabState::Idle,
+            Err(e) if is_interrupt(e) => TabState::Idle,
             Err(_) => TabState::Failed,
         };
+        // Nothing of the turn is left to put a footer under.
+        let undone = taken_back
+            .as_ref()
+            .is_some_and(|yours| transcript.take_back(yours.row));
         match result {
-            Err(nth_session::Error::Interrupted) => transcript.interrupt(elapsed),
+            _ if undone => {}
+            Err(e) if is_interrupt(&e) => transcript.interrupt(elapsed),
             // The bash row says how a command went, and the divider the
             // compaction pushed does for it; neither had the model answer.
             Ok(()) if !ran.answered() => {}
@@ -548,7 +625,16 @@ impl App {
         }
         let steered_waiting = self.inbox.prompts_waiting().is_some();
         match self.turns.after(ending, steered_waiting) {
-            AfterTurn::GiveBack => self.unqueue(),
+            // Always the arm a taken-back prompt meets: it was interrupted.
+            AfterTurn::GiveBack => {
+                let mut unqueued = self.turns.give_back(self.inbox.take_prompts());
+                // Sent before anything unqueued, so it goes in front of it.
+                if let Some(Yours { text, .. }) = taken_back {
+                    unqueued.prompt_parts.insert(0, text);
+                    unqueued.said.insert(0, TAKEN_BACK);
+                }
+                self.back_to_prompt(unqueued);
+            }
             AfterTurn::StartSteered | AfterTurn::StartEmpty => self.start_turn(String::new()),
             AfterTurn::Start(next) => self.start(next),
         }
@@ -602,6 +688,7 @@ impl App {
             .take()
             .map_or(Duration::ZERO, |t| t.elapsed());
         self.running = None;
+        self.yours = None;
         let cx = self.notify_context(elapsed);
         self.notify(Event::Failed(format!("turn task failed: {error}")), &cx);
         self.chat.transcript.fail_turn(format!(
@@ -632,16 +719,16 @@ impl App {
     }
 
     /// Puts what was given back into the prompt, and says on the status
-    /// bar what was dropped.
+    /// bar what was dropped or taken back.
     fn back_to_prompt(
         &mut self,
         Unqueued {
             mut prompt_parts,
-            dropped,
+            said,
         }: Unqueued,
     ) {
-        if !dropped.is_empty() {
-            self.hint = Some(dropped.join(" · ").into());
+        if !said.is_empty() {
+            self.hint = Some(said.join(" · ").into());
         }
         if prompt_parts.is_empty() {
             return;
