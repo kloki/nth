@@ -1,7 +1,7 @@
 //! The loop itself: `App::run` on a screen that draws into a buffer, fed
 //! terminal events through a channel, its frames read as they are drawn.
 
-use std::{future::Future, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{cell::RefCell, future::Future, io, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::bail;
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
@@ -39,16 +39,53 @@ fn idle_app() -> App {
     App::new(config_on(Scripted::idle()))
 }
 
+thread_local! {
+    /// What the screen and ctrl+z's stop did, in order. The loop and the
+    /// script run on the test's thread, so each test sees its own.
+    static HANDOFFS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+
+fn handoff(what: &'static str) {
+    HANDOFFS.with(|handoffs| handoffs.borrow_mut().push(what));
+}
+
+fn handoffs() -> Vec<&'static str> {
+    HANDOFFS.with(|handoffs| handoffs.borrow().clone())
+}
+
+/// [`config_on`] `provider`, its ctrl+z only noting that it stopped.
+fn stopping_config(provider: Scripted) -> AppConfig {
+    AppConfig {
+        stop: || {
+            handoff("stop");
+            Ok(())
+        },
+        ..config_on(provider)
+    }
+}
+
 /// Draws into a buffer and sends each frame's rows to the test.
 struct TestScreen {
     terminal: Terminal<TestBackend>,
     frames: watch::Sender<Vec<String>>,
+    /// Whether the terminal may be handed over; when not, ctrl+g in a test
+    /// never waits on `$EDITOR`.
+    lends: bool,
+    /// The input while the terminal is handed over: kept, not dropped as
+    /// the real one is, so keys sent meanwhile arrive once it is back, as
+    /// crossterm keeps what it read for the next stream.
+    parked: Option<<Self as Screen>::Input>,
+    /// Taken back since the last draw.
+    resumed: bool,
 }
 
 impl Screen for TestScreen {
     type Input = UnboundedReceiver<io::Result<TermEvent>>;
 
     fn draw(&mut self, app: &mut App) -> anyhow::Result<()> {
+        if std::mem::take(&mut self.resumed) {
+            handoff("draw");
+        }
         app.frame(&mut self.terminal)?;
         let buffer = self.terminal.backend().buffer();
         let rows = (0..buffer.area.height)
@@ -62,13 +99,22 @@ impl Screen for TestScreen {
         Ok(())
     }
 
-    /// Refused, so ctrl+g in a test never waits on `$EDITOR`.
-    fn suspend(&mut self, _: &mut Option<Self::Input>) -> anyhow::Result<()> {
-        bail!("no terminal to hand over")
+    fn suspend(&mut self, input: &mut Option<Self::Input>) -> anyhow::Result<()> {
+        if !self.lends {
+            bail!("no terminal to hand over")
+        }
+        handoff("suspend");
+        self.parked = input.take();
+        Ok(())
     }
 
     fn resume(&mut self) -> anyhow::Result<Self::Input> {
-        bail!("no terminal to take back")
+        let Some(input) = self.parked.take() else {
+            bail!("no terminal to take back")
+        };
+        handoff("resume");
+        self.resumed = true;
+        Ok(input)
     }
 }
 
@@ -123,11 +169,26 @@ async fn drive<F, T>(app: &mut App, script: impl FnOnce(Driver) -> F) -> (anyhow
 where
     F: Future<Output = T>,
 {
+    drive_on(app, false, script).await
+}
+
+/// [`drive`] on a screen that hands the terminal over when `lends`.
+async fn drive_on<F, T>(
+    app: &mut App,
+    lends: bool,
+    script: impl FnOnce(Driver) -> F,
+) -> (anyhow::Result<()>, T)
+where
+    F: Future<Output = T>,
+{
     let (keys, input) = unbounded();
     let (frames, seen) = watch::channel(Vec::new());
     let mut screen = TestScreen {
         terminal: Terminal::new(TestBackend::new(80, 24)).expect("test backend"),
         frames,
+        lends,
+        parked: None,
+        resumed: false,
     };
     let script = script(Driver { keys, frames: seen });
     let both = async { tokio::join!(app.run(&mut screen, input), script) };
@@ -392,4 +453,67 @@ async fn a_startup_prompt_continues_a_resumed_session() {
         })
         .collect();
     assert_eq!(users, ["earlier", "and now this"]);
+}
+
+#[tokio::test]
+async fn ctrl_z_hands_the_terminal_back_and_keeps_the_open_picker() {
+    let mut app = App::new(stopping_config(Scripted::idle()));
+    drive_on(&mut app, true, |mut driver| async move {
+        driver.ctrl('m');
+        driver.shows("> ").await;
+        driver.ctrl('z');
+        // Sent before the loop takes ctrl+z, so they wait in the input
+        // while nth is stopped; each must arrive once after.
+        driver.type_text("ab");
+        driver.shows("> ab ").await;
+    })
+    .await
+    .0
+    .expect("runs");
+    assert_eq!(handoffs(), ["suspend", "stop", "resume", "draw"]);
+    assert!(
+        matches!(app.input, crate::app::input::Input::LlmPicker(_)),
+        "the picker is still open"
+    );
+    assert_eq!(app.hint, None);
+}
+
+#[tokio::test]
+async fn ctrl_z_mid_turn_leaves_the_turn_running() {
+    let mut app = App::new(stopping_config(Scripted::hang()));
+    drive_on(&mut app, true, |mut driver| async move {
+        driver.type_text("go on");
+        driver.press(KeyCode::Enter, KeyModifiers::NONE);
+        driver.shows("go on").await;
+        driver.ctrl('z');
+        driver.type_text("next");
+        let rows = driver.shows("next").await;
+        assert!(
+            rows.iter().any(|row| row.contains("esc to cancel")),
+            "the turn still runs:\n{}",
+            rows.join("\n")
+        );
+    })
+    .await
+    .0
+    .expect("runs");
+    assert_eq!(handoffs(), ["suspend", "stop", "resume", "draw"]);
+    assert_eq!(app.prompt.text(), "next");
+}
+
+#[tokio::test]
+async fn ctrl_z_without_a_terminal_to_hand_over_hints_and_never_stops() {
+    let mut app = App::new(stopping_config(Scripted::idle()));
+    drive(&mut app, |mut driver| async move {
+        driver.ctrl('z');
+        driver
+            .shows("cannot suspend: no terminal to hand over")
+            .await;
+        driver.type_text("still here");
+        driver.shows("still here").await;
+    })
+    .await
+    .0
+    .expect("runs");
+    assert!(handoffs().is_empty(), "{:?}", handoffs());
 }

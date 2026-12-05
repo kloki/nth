@@ -28,6 +28,8 @@ pub enum Action {
     /// Opens the showing view in your editor: the plan on its tab, else
     /// the prompt.
     Edit,
+    /// Stops nth and hands the terminal back to the shell until `fg`.
+    Suspend,
     Insert(char),
     /// Moves between the question panel's tabs; at the prompt, switches
     /// between plan and act.
@@ -72,6 +74,7 @@ pub fn action(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('a') if ctrl => Action::AgentPicker,
         KeyCode::Char('p') if ctrl => Action::NextProfile,
         KeyCode::Char('g') if ctrl => Action::Edit,
+        KeyCode::Char('z') if ctrl => Action::Suspend,
         KeyCode::Char('y') if ctrl => Action::CopyCurio,
         // Terminals report ctrl+shift+t either way; only those that
         // disambiguate escape codes tell it from ctrl+t at all.
@@ -128,6 +131,9 @@ impl App {
             Action::Content(index) => return self.content.select(index),
             Action::CloseContent => return self.close_content(),
             Action::StopContent => return self.stop_content(),
+            // Before any panel sees it, so a picker or a question open now
+            // is still open after `fg`.
+            Action::Suspend => return self.ask_suspend(),
             Action::PageUp | Action::PageDown | Action::Top | Action::Bottom => {
                 return self.scroll(action);
             }
@@ -184,6 +190,7 @@ impl App {
             | Action::Content(_)
             | Action::CloseContent
             | Action::StopContent
+            | Action::Suspend
             | Action::PageUp
             | Action::PageDown
             | Action::Top

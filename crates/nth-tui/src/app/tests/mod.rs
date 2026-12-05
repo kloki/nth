@@ -49,13 +49,15 @@ pub(crate) fn app_on(session: Session, provider: Arc<dyn Provider>) -> App {
 
 impl AppConfig {
     /// The chat on [`runtime`]'s `session` and `provider`, its subagents
-    /// reporting to it, saving and recalling nothing, and with nowhere for
-    /// text or links to go, so no test reaches your clipboard or desktop.
+    /// reporting to it, saving and recalling nothing, with nowhere for
+    /// text or links to go, so no test reaches your clipboard or desktop,
+    /// and a ctrl+z that never stops the test run.
     pub(crate) fn test(session: Session, provider: Arc<dyn Provider>) -> Self {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         Self {
             clipboard: |_| Ok(()),
             opener: |_| Ok(()),
+            stop: || Ok(()),
             ..Self::new(
                 runtime(session, provider),
                 nth_session::Subagents::new(tx),
