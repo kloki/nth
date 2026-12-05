@@ -325,6 +325,14 @@ pub(crate) mod tests {
         let mut sessions = listed();
         sessions.push(summary("issue 20261205", 1));
         assert_eq!(shown(&typed(sessions, "20261205")), ["issue 20261205"]);
+        // A well-formed id that no listed session has is just text.
+        let mut sessions = listed();
+        let unlisted = "00000000-0000-4000-8000-000000000009";
+        sessions.push(summary(&format!("about {unlisted}"), 1));
+        assert_eq!(
+            shown(&typed(sessions, unlisted)),
+            [format!("about {unlisted}")]
+        );
         assert_eq!(shown(&typed(listed(), "alpha")), ["alpha"]);
     }
 

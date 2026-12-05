@@ -144,6 +144,16 @@ impl LlmPicker {
         self.refilter(|filter| filter.push(c));
     }
 
+    /// Pasted text, as if typed; line breaks and other control characters
+    /// are dropped.
+    pub fn insert_str(&mut self, text: &str) {
+        self.refilter(|filter| {
+            for c in text.chars().filter(|c| !c.is_control()) {
+                filter.push(c);
+            }
+        });
+    }
+
     pub fn backspace(&mut self) {
         self.refilter(Filter::pop);
     }
@@ -284,6 +294,13 @@ pub(crate) mod tests {
     fn opens_on_the_model_in_use() {
         assert_eq!(ready("plain").chosen().map(|c| c.0), Some("plain".into()));
         assert_eq!(ready("gone").chosen().map(|c| c.0), Some("glm".into()));
+    }
+
+    #[test]
+    fn a_paste_filters_as_typing_does() {
+        let mut picker = ready("glm");
+        picker.insert_str("pla\nin");
+        assert_eq!(picker.chosen().map(|c| c.0), Some("plain".into()));
     }
 
     #[test]

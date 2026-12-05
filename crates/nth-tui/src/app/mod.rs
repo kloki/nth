@@ -1178,6 +1178,7 @@ impl App {
             TermEvent::Paste(text) => match &mut self.input {
                 Input::Search(picker) => picker.insert_str(&text),
                 Input::SessionPicker(picker) => picker.insert_str(&text),
+                Input::LlmPicker(picker) => picker.insert_str(&text),
                 _ => {}
             },
             _ => {}

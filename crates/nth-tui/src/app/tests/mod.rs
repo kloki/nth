@@ -366,6 +366,23 @@ fn a_paste_into_the_session_picker_filters_it() {
 }
 
 #[test]
+fn a_paste_into_the_model_picker_filters_it() {
+    use crate::llm_picker::{LlmPicker, Target, tests::model};
+
+    let mut app = test_app();
+    let mut picker = LlmPicker::new(Target::Act, "glm", nth_protocol::Effort::Default);
+    picker.load(Ok(vec![model("glm", true), model("plain", false)].into()));
+    app.input = Input::LlmPicker(picker);
+
+    app.on_terminal(TermEvent::Paste("plain\n".into()));
+
+    let Input::LlmPicker(picker) = &app.input else {
+        panic!("the picker stays open");
+    };
+    assert_eq!(picker.chosen().map(|c| c.0), Some("plain".into()));
+}
+
+#[test]
 fn a_tiny_terminal_draws_a_question_without_overflow() {
     use crate::question::tests::{panel, question};
 
