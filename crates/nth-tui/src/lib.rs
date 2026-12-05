@@ -94,6 +94,13 @@ pub struct PreparedRuntime {
 /// repository: what the chat started on came through the same steps.
 pub type Reload = Arc<dyn Fn(Session) -> BoxFuture<'static, Result<PreparedRuntime>> + Send + Sync>;
 
+/// Whether the chat reads keys from `/dev/tty` when stdin is not a
+/// terminal, as `nth -p -` leaves it. crossterm opens `/dev/tty` then on
+/// every Unix, but only Linux's epoll can wait on it; macOS's kqueue cannot
+/// without crossterm's `use-dev-tty`, so there the chat would die on its
+/// first key.
+pub const KEYS_FROM_DEV_TTY: bool = cfg!(target_os = "linux");
+
 /// What the chat runs with beyond a runtime: the accounts `/connect` signs
 /// in to, how `/resume` prepares another runtime and what to send at start.
 pub struct Settings {
@@ -125,9 +132,11 @@ pub async fn run(
 ) -> Result<()> {
     // Without this check, piped or tty-less runs would write setup escape
     // codes into the pipe and then fail on raw mode. Keys need no terminal
-    // on stdin: once `nth -p -` has read a pipe there, crossterm reads them
-    // from /dev/tty, which a run without a controlling terminal cannot open.
-    if !stdout().is_terminal() || !(stdin().is_terminal() || controlling_terminal()) {
+    // on stdin where crossterm reads them from /dev/tty instead (once
+    // `nth -p -` has read a pipe there), which a run without a controlling
+    // terminal cannot open.
+    let keys = stdin().is_terminal() || (KEYS_FROM_DEV_TTY && controlling_terminal());
+    if !stdout().is_terminal() || !keys {
         bail!("the interactive chat needs a terminal; use `nth run` for scripted use");
     }
     // Without a data directory, prompts are still recalled for this run.
