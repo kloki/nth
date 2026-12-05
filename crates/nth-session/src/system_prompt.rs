@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use Variant::{Append, Replace};
 use jiff::Zoned;
 use nth_context::{Context, Memory, memory};
 use nth_directories::project_root;
@@ -46,11 +47,10 @@ enum Variant {
     Append(&'static str),
 }
 
-use Variant::{Append, Replace};
-
-/// Model-id substring → its own persona, first match wins, in opencode's
-/// `provider()` order; a model matching none gets the default. Drop a new file
-/// in `prompts/system/` and add a row here.
+/// Model-id substring → its own persona, first match wins, so a row goes
+/// above every broader one that would also match its ids: muse first, then
+/// the GPT-6.2 ids ahead of the beast and astra rows. A model matching none
+/// gets the default. Drop a new file in `prompts/system/` and add a row here.
 const BY_MODEL: &[(&str, Variant)] = &[
     ("muse", Append(include_str!("prompts/system/meta.md"))),
     // opencode's GPT-6.2 ids, ahead of everything else that would match them.
@@ -92,7 +92,7 @@ fn template(model: &str) -> Cow<'static, str> {
     let model = model.to_lowercase();
     let variant = BY_MODEL
         .iter()
-        .find(|(needle, _)| model.contains(needle))
+        .find(|(needle, _)| names(&model, needle))
         .map(|(_, variant)| variant);
     match variant {
         None => Cow::Borrowed(TEMPLATE),
@@ -100,6 +100,17 @@ fn template(model: &str) -> Cow<'static, str> {
         // A blank line between, as between any two sections.
         Some(Append(extra)) => Cow::Owned(format!("{TEMPLATE}\n{extra}")),
     }
+}
+
+/// Whether `model` contains `needle`. A needle ending in a digit names a
+/// version, so it does not count where the id goes on with another digit:
+/// `gpt-6-2` is not in the dated `gpt-6-2026-03-05`, which opencode would
+/// give the GPT-6.2 prompt.
+fn names(model: &str, needle: &str) -> bool {
+    let versioned = needle.ends_with(|c: char| c.is_ascii_digit());
+    model.match_indices(needle).any(|(at, _)| {
+        !versioned || !model[at + needle.len()..].starts_with(|c: char| c.is_ascii_digit())
+    })
 }
 
 /// The system prompt of a session run for you: the model's persona, or
@@ -663,6 +674,23 @@ mod tests {
             assert!(!template.contains(GPT_6_2_MARK), "{id}");
             assert!(template.contains("## Autonomy"), "{id} gets astra");
         }
+    }
+
+    #[test]
+    fn a_dated_gpt_6_snapshot_is_not_gpt_6_2() {
+        assert!(template("gpt-6-2").contains(GPT_6_2_MARK));
+        assert!(template("gpt-6-2-sol").contains(GPT_6_2_MARK));
+        assert!(template("gpt-62").contains(GPT_6_2_MARK));
+
+        // Another digit makes it another version: a date here, not 6.2.
+        for id in ["gpt-6-2026-03-05", "gpt-620"] {
+            let template = template(id);
+            assert!(!template.contains(GPT_6_2_MARK), "{id}");
+        }
+        assert!(
+            template("gpt-6-2026-03-05").contains("## Autonomy"),
+            "astra"
+        );
     }
 
     #[test]
