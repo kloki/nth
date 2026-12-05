@@ -35,6 +35,7 @@ mod search;
 mod session_picker;
 mod settings;
 mod subagent;
+mod suspend;
 #[cfg(test)]
 pub(crate) mod tests;
 mod turn;
@@ -297,12 +298,17 @@ pub struct App {
     opener: fn(&str) -> std::io::Result<()>,
     /// Where ctrl+g writes the copy your editor opens.
     editor_dir: PathBuf,
+    /// How ctrl+z stops nth until the shell continues it; tests never stop.
+    stop: fn() -> std::io::Result<()>,
     /// `nth -p`'s prompt, sent as if typed once the first frame is drawn;
     /// taken then, so it is sent once.
     startup_prompt: Option<String>,
     /// ctrl+g asked for the editor, on this target; the loop opens it
     /// after this step.
     pending_editor: Option<editor::Target>,
+    /// ctrl+z asked to stop nth; the loop does after this step, as it
+    /// owns the terminal and the key stream.
+    pending_suspend: bool,
     /// The plan copy your editor has open; the app draws nothing while it
     /// runs.
     editing: Option<editor::Editing>,
@@ -352,6 +358,8 @@ pub struct AppConfig {
     pub opener: fn(&str) -> std::io::Result<()>,
     /// Where ctrl+g writes the copy your editor opens.
     pub editor_dir: PathBuf,
+    /// How ctrl+z stops nth until the shell continues it.
+    pub stop: fn() -> std::io::Result<()>,
     /// A prompt to send as if typed once the chat has drawn its first
     /// frame: `nth -p`.
     pub startup_prompt: Option<String>,
@@ -377,6 +385,7 @@ impl AppConfig {
             clipboard: crate::terminal::copy,
             opener: nth_auth::open_browser,
             editor_dir: std::env::temp_dir().join("nth"),
+            stop: crate::terminal::stop,
             startup_prompt: None,
         }
     }
@@ -505,6 +514,7 @@ impl App {
             clipboard,
             opener,
             editor_dir,
+            stop,
             startup_prompt,
         } = config;
         let session = &runtime.session;
@@ -612,8 +622,10 @@ impl App {
             clipboard,
             opener,
             editor_dir,
+            stop,
             startup_prompt,
             pending_editor: None,
+            pending_suspend: false,
             editing: None,
             editor: Job::default(),
             notify_errors: notifier.errors(),
@@ -719,6 +731,7 @@ impl App {
             if self.pending_editor.is_some() {
                 self.open_editor(screen, &mut input).await;
             }
+            self.suspend(screen, &mut input)?;
             if !self.is_editing() {
                 screen.draw(self)?;
             }

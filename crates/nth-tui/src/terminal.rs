@@ -107,6 +107,36 @@ fn resume(terminal: &mut DefaultTerminal) -> Result<()> {
     Ok(())
 }
 
+/// Stops nth where it is, as ctrl+z stops a program that leaves the key
+/// to the terminal: raw mode turns that into a key, so nth sends the
+/// signal itself, after `suspend` gave the terminal back. Returns once the
+/// shell's `fg` continues it, or at once where no shell stops jobs (a
+/// group with no parent in the session to resume it, as under a terminal
+/// started on nth alone, ignores the signal).
+///
+/// The whole process group, not nth alone, as the terminal would: a
+/// wrapper that waits on nth (a script that does not `exec` it) shares its
+/// job, and the shell gives the prompt back only once every process of the
+/// job has stopped, so stopping nth alone would leave the shell waiting.
+pub fn stop() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        // SAFETY: kill takes no pointers; pid 0 is this process's group.
+        if unsafe { libc::kill(0, libc::SIGTSTP) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no shell job control here",
+        ))
+    }
+}
+
 /// The modes on top of what `ratatui::init` enables: the mouse, pasting,
 /// focus reports and keys told apart.
 fn capture() {

@@ -50,6 +50,13 @@ fn sections() -> Vec<Line<'static>> {
             ],
         ),
         (
+            "anywhere · available from every input panel",
+            &[(
+                "Ctrl+Z",
+                "suspend to the shell; fg brings nth back with the same panel open",
+            )],
+        ),
+        (
             "prompt · normal input",
             &[
                 (

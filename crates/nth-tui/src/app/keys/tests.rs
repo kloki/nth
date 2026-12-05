@@ -37,6 +37,8 @@ fn maps_keys_to_actions() {
     assert_eq!(key(KeyCode::Char('a'), ctrl), Some(Action::AgentPicker));
     assert_eq!(key(KeyCode::Char('a'), none), Some(Action::Insert('a')));
     assert_eq!(key(KeyCode::Char('p'), ctrl), Some(Action::NextProfile));
+    assert_eq!(key(KeyCode::Char('z'), ctrl), Some(Action::Suspend));
+    assert_eq!(key(KeyCode::Char('z'), none), Some(Action::Insert('z')));
     assert_eq!(key(KeyCode::Down, none), Some(Action::SelectNext));
     assert_eq!(key(KeyCode::Up, none), Some(Action::SelectPrev));
     assert_eq!(key(KeyCode::Tab, none), Some(Action::NextTab));
