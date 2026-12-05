@@ -220,6 +220,10 @@ pub struct App {
     /// The ledger with what the running turn, or compaction, has spent so
     /// far on top, as its last `Event::Spend` said; `None` between turns.
     running: Option<Ledger>,
+    /// The prompt of yours the running turn started with, which an Esc
+    /// before the model answers gives back; `None` between turns, and for
+    /// a turn nobody typed.
+    yours: Option<turn::Yours>,
     /// The LLMs the endpoint serves, kept once listed; after a failure the
     /// next open asks again.
     llms: Option<Listing>,
@@ -561,6 +565,7 @@ impl App {
             usage: None,
             ledger: Ledger::default(),
             running: None,
+            yours: None,
             llms: None,
             llm_listing: Job::default(),
             chatgpt,

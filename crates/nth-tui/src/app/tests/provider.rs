@@ -24,6 +24,9 @@ pub(crate) enum Reply {
     Hang,
     /// These events once the gate opens: a model mid-work.
     HangUntil(Arc<Notify>, Vec<StreamEvent>),
+    /// These events, then the stream never ends, until the request is
+    /// dropped: a model mid-answer.
+    Stall(Vec<StreamEvent>),
 }
 
 impl Reply {
@@ -82,6 +85,12 @@ impl Scripted {
     /// A provider that never answers.
     pub(crate) fn hang() -> Self {
         Self::default().with_fallback(Reply::Hang)
+    }
+
+    /// A provider that starts every answer with `text`, then never goes on.
+    pub(crate) fn stall(text: &str) -> Self {
+        let started = vec![StreamEvent::TextDelta(text.into())];
+        Self::default().with_fallback(Reply::Stall(started))
     }
 
     /// What every request past the script gets.
@@ -148,6 +157,16 @@ impl Provider for Scripted {
                     std::future::pending().await
                 }
                 .boxed()
+            }
+            Reply::Stall(reply) => {
+                let guard = SetOnDrop(self.dropped.clone());
+                let reply = events(reply)
+                    .chain(futures::stream::pending())
+                    .map(move |event| {
+                        let _guard = &guard;
+                        event
+                    });
+                async move { Ok(reply.boxed()) }.boxed()
             }
             Reply::HangUntil(gate, reply) => {
                 let guard = SetOnDrop(self.dropped.clone());

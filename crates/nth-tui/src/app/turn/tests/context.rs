@@ -51,12 +51,13 @@ fn has_user(preview: &Preview, text: &str) -> bool {
 
 #[tokio::test]
 async fn the_tab_follows_the_turn_and_refreshes_on_events() {
-    let hang = Arc::new(Scripted::hang());
+    // Answered, so Esc leaves each prompt in the session.
+    let stall = Arc::new(Scripted::stall("on it"));
     let session = Session::new("glm", "/repo".into());
-    let mut app = app_on(session, hang.clone());
+    let mut app = app_on(session, stall);
 
     send(&mut app, "one");
-    hang.asked.notified().await;
+    until_answered(&mut app).await;
     assert!(
         !app.context_tab.slot.builds(),
         "a closed tab asks the turn for nothing"
@@ -88,6 +89,7 @@ async fn the_tab_follows_the_turn_and_refreshes_on_events() {
         has_user(&snapshot, "two"),
         "open as it starts, it shows the turn"
     );
+    until_answered(&mut app).await;
     app.interrupt();
     end(&mut app).await;
     assert!(!app.context_tab.slot.builds());

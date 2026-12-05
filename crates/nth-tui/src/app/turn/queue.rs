@@ -102,12 +102,12 @@ pub(crate) enum Stop {
 }
 
 /// What goes back to the prompt when the queue is given up: the prompts,
-/// commands and an approval's instructions, oldest first, and what was
-/// dropped, for the status bar.
+/// commands and an approval's instructions, oldest first, and what the
+/// status bar says of it: what was dropped, and a prompt taken back.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Unqueued {
     pub prompt_parts: Vec<String>,
-    pub dropped: Vec<&'static str>,
+    pub said: Vec<&'static str>,
 }
 
 #[derive(Debug, Default)]
@@ -217,7 +217,7 @@ impl TurnQueue {
     /// still comes back `Ok`, but it still means stop.
     pub fn ended(&mut self, result: &Result<(), nth_session::Error>) -> Ending {
         let interrupted = std::mem::take(&mut self.interrupted)
-            || matches!(result, Err(nth_session::Error::Interrupted));
+            || result.as_ref().is_err_and(super::is_interrupt);
         self.steerable = None;
         Ending {
             interrupted,
@@ -279,8 +279,8 @@ impl TurnQueue {
                 Queued::PlanEdits { .. } => "plan edits discarded",
             };
             // The status bar names each kind once, however often it queued.
-            if !unqueued.dropped.contains(&dropped) {
-                unqueued.dropped.push(dropped);
+            if !unqueued.said.contains(&dropped) {
+                unqueued.said.push(dropped);
             }
         }
         unqueued
@@ -460,7 +460,7 @@ mod tests {
                     "skip the migration".into(),
                     "!make".into()
                 ],
-                dropped: vec![
+                said: vec![
                     "plan approval discarded",
                     "compaction discarded",
                     "plan edits discarded",

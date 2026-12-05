@@ -167,6 +167,10 @@ impl Transcript {
         self.items.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = &Entry> {
         self.items.iter().map(|item| &item.entry)
     }
@@ -397,6 +401,32 @@ impl Transcript {
         self.close_reasoning();
         self.stop_running_tools("interrupted");
         self.push(Entry::Interrupted { elapsed });
+    }
+
+    /// Undoes a turn the user stopped before the model answered: the
+    /// prompt row at `at` goes, and so does what the model streamed after
+    /// it that the session did not keep (thinking, blank text, a retry).
+    /// Notices stay, as they do in the history. Whether `at` held a prompt
+    /// row to take.
+    pub fn take_back(&mut self, at: usize) -> bool {
+        if !matches!(
+            self.items.get(at),
+            Some(Item {
+                entry: Entry::User(_),
+                ..
+            })
+        ) {
+            return false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        let after = self.items.split_off(at);
+        self.items.extend(after.into_iter().skip(1).filter(|item| {
+            !matches!(
+                item.entry,
+                Entry::Reasoning { .. } | Entry::Answer(_) | Entry::Retry { .. }
+            )
+        }));
+        true
     }
 
     /// Closes a turn whose task died under it, with `error` as the footer;

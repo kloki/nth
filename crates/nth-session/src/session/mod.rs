@@ -15,6 +15,7 @@ use crate::{Compaction, DEFAULT_MAX_STEPS, DEFAULT_TOOL_TIMEOUT, Ledger, plan, s
 mod shell;
 mod turn;
 
+pub use turn::Prompt;
 pub(crate) use turn::TurnInput;
 
 fn first_line(text: &str) -> &str {
@@ -189,6 +190,10 @@ pub struct Session {
     /// on; a change reaches it at its next step.
     #[serde(skip)]
     watch: Watch,
+    /// How to take back the prompt of the last turn, which the model left
+    /// unanswered; see [`Session::take_back`].
+    #[serde(skip)]
+    unanswered: Option<turn::Unanswered>,
 }
 
 impl Session {
@@ -238,6 +243,7 @@ impl Session {
             persona: None,
             context,
             watch: Watch::default(),
+            unanswered: None,
         }
     }
 

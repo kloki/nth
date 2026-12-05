@@ -30,19 +30,46 @@ mod save;
 mod shell;
 mod steer;
 
-/// An app whose turn is running against a provider that never
-/// answers, and the flag that shows when that turn's request was
-/// dropped.
+/// An app whose turn is running, the model mid-answer against a provider
+/// that never goes on, and the flag that shows when that turn's request
+/// was dropped. An Esc stops it as an answered turn.
 async fn busy_app() -> (App, Arc<AtomicBool>) {
+    let stall = Arc::new(Scripted::stall("on it"));
+    let dropped = stall.dropped.clone();
+    let session = Session::new("glm", "/repo".into());
+    let mut app = app_on(session, stall);
+    app.prompt.insert_str("go");
+    app.submit();
+    until_answered(&mut app).await;
+    assert!(app.is_busy());
+    (app, dropped)
+}
+
+/// An app whose turn is running against a provider that never answers,
+/// so an Esc stops it before the model said anything.
+async fn unanswered_app() -> (App, Arc<AtomicBool>) {
     let hang = Arc::new(Scripted::hang());
     let dropped = hang.dropped.clone();
     let session = Session::new("glm", "/repo".into());
-    let mut app = app_on(session, hang);
+    let mut app = app_on(session, hang.clone());
     app.prompt.insert_str("go");
     app.submit();
-    tokio::task::yield_now().await;
+    hang.asked.notified().await;
     assert!(app.is_busy());
     (app, dropped)
+}
+
+/// Hands the app the running turn's events until the model's text
+/// starts, so an Esc from here on finds the prompt answered.
+async fn until_answered(app: &mut App) {
+    loop {
+        let event = app.channels.events.rx.recv().await.expect("the turn runs");
+        let text = matches!(event, Event::TextDelta(_));
+        app.on_session(event);
+        if text {
+            return;
+        }
+    }
 }
 
 /// Lets the running turn task finish before the app hears of it, as
@@ -108,11 +135,85 @@ async fn esc_interrupts_the_turn_and_keeps_the_session() {
     assert!(!app.is_busy());
     assert!(dropped.load(Ordering::SeqCst), "request kept running");
     let session = app.session.as_ref().expect("session came back");
-    assert_eq!(session.messages.last(), Some(&Message::User("go".into())));
-    assert!(matches!(
-        app.chat.transcript.entries().last(),
-        Some(Entry::Interrupted { .. })
-    ));
+    let answered = Message::Assistant(nth_protocol::AssistantMessage {
+        text: "on it".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        session.messages[1..],
+        [Message::User("go".into()), answered],
+        "the prompt and the start of its answer stay"
+    );
+    let entries: Vec<_> = app.chat.transcript.entries().collect();
+    assert_eq!(entries[0], &Entry::User("go".into()));
+    assert!(matches!(entries.last(), Some(Entry::Interrupted { .. })));
+    assert!(app.prompt.is_empty(), "nothing comes back");
+    assert_eq!(app.hint, None);
+}
+
+#[tokio::test]
+async fn esc_before_the_model_answers_gives_the_prompt_back() {
+    let (mut app, dropped) = unanswered_app().await;
+
+    app.on_key(KeyEvent::from(KeyCode::Esc));
+    let ended = app.turn.join().await.expect("turn task finished");
+    app.end_turn(ended);
+
+    assert!(!app.is_busy());
+    assert!(dropped.load(Ordering::SeqCst), "request kept running");
+    let session = app.session.as_ref().expect("session came back");
+    assert!(
+        !session
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::User(_))),
+        "the prompt left the history: {:?}",
+        session.messages
+    );
+    assert!(app.chat.transcript.is_empty(), "nor the chat");
+    assert_eq!(app.prompt.text(), "go");
+    assert_eq!(app.hint.as_deref(), Some("prompt returned to the input"));
+}
+
+#[tokio::test]
+async fn a_prompt_given_back_goes_before_what_you_typed_since() {
+    let (mut app, _) = unanswered_app().await;
+    app.prompt.insert_str("more");
+
+    app.on_key(KeyEvent::from(KeyCode::Esc));
+    end(&mut app).await;
+
+    assert_eq!(app.prompt.text(), "go\n\nmore");
+}
+
+#[tokio::test]
+async fn a_prompt_given_back_is_saved_without_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hang = Arc::new(Scripted::hang());
+    let mut session = Session::new("glm", dir.path().to_path_buf());
+    let answer = Message::Assistant(nth_protocol::AssistantMessage {
+        text: "ok".into(),
+        ..Default::default()
+    });
+    session.messages.push(Message::User("first".into()));
+    session.messages.push(answer.clone());
+    let mut config = AppConfig::test(session, hang.clone());
+    config.store = Some(Store::at(dir.path().join("sessions")));
+    let mut app = App::new(config);
+    app.prompt.insert_str("go");
+    app.submit();
+    hang.asked.notified().await;
+
+    app.on_key(KeyEvent::from(KeyCode::Esc));
+    end(&mut app).await;
+
+    let store = Store::at(dir.path().join("sessions"));
+    let saved = store.load(app.session_id).await.expect("saved");
+    assert_eq!(
+        saved.messages.last(),
+        Some(&answer),
+        "`nth -c` would send it again"
+    );
 }
 
 #[tokio::test]
