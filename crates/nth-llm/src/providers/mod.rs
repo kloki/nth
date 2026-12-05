@@ -815,6 +815,88 @@ mod tests {
         }
     }
 
+    /// The body a one-system-prompt request sends to `endpoint` for
+    /// `model`, over responses.
+    async fn responses_body(
+        endpoint: impl FnOnce(String) -> EndpointConfig,
+        model: &str,
+        catalog: Snapshot,
+    ) -> serde_json::Value {
+        let (url, sent) =
+            crate::testing::serve_once(include_bytes!("../../tests/fixtures/zen_responses.sse"))
+                .await;
+        let providers = Providers::build(
+            vec![endpoint(url)],
+            Vec::new(),
+            model,
+            reqwest::Client::new(),
+            catalog,
+        )
+        .expect("configured");
+        let messages = [
+            Message::System("You are nth.".into()),
+            Message::User("Hi.".into()),
+        ];
+        let events: Vec<_> = providers
+            .stream(Request {
+                model,
+                session_id: "ses_1",
+                parent_session_id: None,
+                effort: Default::default(),
+                messages: &messages,
+                tools: &[],
+            })
+            .await
+            .expect("streams")
+            .collect()
+            .await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        let (head, body) = sent.await.expect("a request");
+        assert!(head.starts_with("POST /responses "), "{head}");
+        serde_json::from_str(&body).expect("JSON body")
+    }
+
+    #[tokio::test]
+    async fn chatgpt_keeps_the_system_prompt_in_instructions() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (store, chatgpt) = chatgpt(&dir);
+        connect(&store).await;
+        let endpoint = |url| EndpointConfig {
+            base_url: url,
+            ..EndpointConfig::chatgpt(chatgpt)
+        };
+
+        let body = responses_body(endpoint, "chatgpt/gpt-5.5", openai()).await;
+
+        assert_eq!(body["instructions"], "You are nth.");
+        assert_eq!(
+            body["input"],
+            serde_json::json!([
+                {"role": "user", "content": [{"type": "input_text", "text": "Hi."}]},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_configured_responses_provider_sends_the_system_prompt_as_a_developer_message() {
+        let endpoint = |url| EndpointConfig {
+            base_url: url,
+            models: vec!["gpt-5.5".into()],
+            ..endpoint("openai")
+        };
+
+        let body = responses_body(endpoint, "openai/gpt-5.5", openai()).await;
+
+        assert!(body.get("instructions").is_none(), "{body}");
+        assert_eq!(
+            body["input"],
+            serde_json::json!([
+                {"role": "developer", "content": [{"type": "input_text", "text": "You are nth."}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "Hi."}]},
+            ])
+        );
+    }
+
     #[tokio::test]
     async fn a_chatgpt_list_refused_leaves_chatgpt_failed() {
         let dir = tempfile::tempdir().expect("a temp dir");

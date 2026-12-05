@@ -74,6 +74,14 @@ impl Endpoint {
     /// On the `http` client every endpoint shares, so they need one pool.
     pub(crate) fn new(config: EndpointConfig, http: reqwest::Client) -> Self {
         let base_url = config.base_url.trim_end_matches('/').to_string();
+        // Measured on 2026-12-05: gpt-6.2-sol through the ChatGPT sign-in
+        // read the cache under `instructions` (1 of 4 requests) and never
+        // with developer messages (0 of 9). opencode's API-key evidence
+        // favours developer messages, so every other endpoint sends those.
+        let system = match config.credentials {
+            Credentials::ChatGpt(_) => responses::System::Instructions,
+            Credentials::Key(_) => responses::System::Developer,
+        };
         let kind = match config.credentials {
             Credentials::Key(key) => Kind::Configured {
                 key,
@@ -91,7 +99,7 @@ impl Endpoint {
             },
             chat: chat_completions::Client::new(http.clone(), base_url.clone()),
             messages: messages::Client::new(http.clone(), base_url.clone()),
-            responses: responses::Client::new(http.clone(), base_url.clone()),
+            responses: responses::Client::new(http.clone(), base_url.clone(), system),
             base_url,
             kind,
             http,

@@ -75,11 +75,19 @@ fn final_refusal(body: &str) -> bool {
 /// Where requests go, under the endpoint's base URL.
 const ROUTE: &str = "/responses";
 
-pub(crate) struct Client(stream::Client);
+pub(crate) use wire::System;
+
+pub(crate) struct Client {
+    client: stream::Client,
+    system: System,
+}
 
 impl Client {
-    pub(crate) fn new(http: reqwest::Client, base_url: String) -> Self {
-        Self(stream::Client::new(http, base_url, ROUTE))
+    pub(crate) fn new(http: reqwest::Client, base_url: String, system: System) -> Self {
+        Self {
+            client: stream::Client::new(http, base_url, ROUTE),
+            system,
+        }
     }
 
     /// `reasons` is whether the model is known to reason, which asks for
@@ -92,9 +100,10 @@ impl Client {
         auth: &Auth,
         wait: Duration,
     ) -> Result<BoxStream<'static, Result<StreamEvent, BoxError>>, BoxError> {
-        let builder = auth.bearer(self.0.post()).json(&wire::body(
+        let builder = auth.bearer(self.client.post()).json(&wire::body(
             request.model,
             request.session_id,
+            self.system,
             request.effort,
             reasons,
             request.messages,
@@ -633,7 +642,7 @@ mod tests {
     #[tokio::test]
     async fn an_overflow_refusal_becomes_a_context_overflow() {
         let (url, _) = serve_status(400, OVERFLOW).await;
-        let client = Client::new(reqwest::Client::new(), url);
+        let client = Client::new(reqwest::Client::new(), url, System::Developer);
         let error = client
             .stream(request(), false, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
@@ -649,7 +658,7 @@ mod tests {
     #[tokio::test]
     async fn an_ordinary_400_stays_a_status_error() {
         let (url, _) = serve_status(400, ORDINARY).await;
-        let client = Client::new(reqwest::Client::new(), url);
+        let client = Client::new(reqwest::Client::new(), url, System::Developer);
         let error = client
             .stream(request(), false, &Auth::Key("key".into()), RESPONSE_TIMEOUT)
             .await
