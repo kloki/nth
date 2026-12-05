@@ -33,6 +33,7 @@ fn monitor_line(app: &mut App, line: &str) {
             description: "build".into(),
             command: "make".into(),
             log: "/tmp/build.log".into(),
+            quiet: false,
         });
     }
     app.on_monitor(MonitorEvent::Output {

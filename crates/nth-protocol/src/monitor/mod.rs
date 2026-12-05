@@ -24,6 +24,9 @@ pub enum MonitorEvent {
         description: String,
         command: String,
         log: PathBuf,
+        /// It sends no `Output`, only its end: a bash command moved to the
+        /// background, whose output goes to the log alone.
+        quiet: bool,
     },
     /// One line of output, or of what the model wrote to its stdin. Only
     /// stdout lines are events for the model.
@@ -62,6 +65,11 @@ pub enum MonitorEnd {
     },
     /// It printed more than the model could take in.
     Flooded,
+    /// A bash command moved to the background still ran this long after
+    /// the move, and was killed.
+    Expired {
+        after_ms: u64,
+    },
     Stopped(StoppedBy),
 }
 
@@ -99,6 +107,11 @@ impl fmt::Display for MonitorEnd {
                     "stopped: too many events, start it again with a tighter filter"
                 )
             }
+            MonitorEnd::Expired { after_ms } => write!(
+                f,
+                "expired: killed {}s after it moved to the background",
+                after_ms / 1000
+            ),
             MonitorEnd::Stopped(StoppedBy::Model) => write!(f, "stopped with monitor_stop"),
             MonitorEnd::Stopped(StoppedBy::User) => write!(f, "stopped by the user"),
             MonitorEnd::Stopped(StoppedBy::Exit) => write!(f, "stopped: nth exited"),
