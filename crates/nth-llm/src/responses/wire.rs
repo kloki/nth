@@ -15,13 +15,6 @@ pub(super) fn body(
     messages: &[Message],
     tools: &[ToolSpec],
 ) -> Value {
-    let instructions: Vec<&str> = messages
-        .iter()
-        .filter_map(|m| match m {
-            Message::System(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
     let mut body = json!({
         "model": model,
         "stream": true,
@@ -33,9 +26,6 @@ pub(super) fn body(
         "prompt_cache_key": session_id,
         "input": messages.iter().flat_map(items).collect::<Vec<_>>(),
     });
-    if !instructions.is_empty() {
-        body["instructions"] = json!(instructions.join("\n\n"));
-    }
     if let Some(effort) = effort.wire() {
         body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
     } else if reasons {
@@ -47,12 +37,17 @@ pub(super) fn body(
     body
 }
 
-/// A message as input items: an assistant reply is its text, if any, then
-/// one item per tool call. Reasoning is not sent back: replaying it needs
-/// the encrypted form the API returns, which nth does not keep.
+/// A message as input items: a system message is a developer message
+/// where it stands, rather than the top-level `instructions`, which some
+/// models (GPT-6.2) never cache; an assistant reply is its text, if any,
+/// then one item per tool call. Reasoning is not sent back: replaying it
+/// needs the encrypted form the API returns, which nth does not keep.
 fn items(message: &Message) -> Vec<Value> {
     match message {
-        Message::System(_) => Vec::new(),
+        Message::System(text) => vec![json!({
+            "role": "developer",
+            "content": [{ "type": "input_text", "text": text }],
+        })],
         Message::User(text) => vec![json!({
             "role": "user",
             "content": [{ "type": "input_text", "text": text }],
@@ -158,8 +153,8 @@ mod tests {
                 "stream": true,
                 "store": false,
                 "prompt_cache_key": "ses_1",
-                "instructions": "You are nth.",
                 "input": [
+                    { "role": "developer", "content": [{ "type": "input_text", "text": "You are nth." }] },
                     { "role": "user", "content": [{ "type": "input_text", "text": "Read both." }] },
                     { "role": "assistant", "content": [{ "type": "output_text", "text": "Reading." }] },
                     {
@@ -180,6 +175,38 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn the_system_prompt_leads_the_input_as_a_developer_message() {
+        let messages = [
+            Message::System("You are nth.".into()),
+            Message::User("Hi.".into()),
+        ];
+
+        let body = body("gpt-x", "s", Effort::Default, false, &messages, &[]);
+
+        assert_eq!(body["input"][0]["role"], "developer");
+        assert_eq!(body["input"][0]["content"][0]["text"], "You are nth.");
+        assert_eq!(body["input"][1]["role"], "user");
+        assert_eq!(body["input"][1]["content"][0]["text"], "Hi.");
+        assert!(body.get("instructions").is_none());
+    }
+
+    #[test]
+    fn each_system_message_is_its_own_developer_item_in_order() {
+        let messages = [
+            Message::System("First.".into()),
+            Message::System("Second.".into()),
+            Message::User("Hi.".into()),
+        ];
+
+        let body = body("gpt-x", "s", Effort::Default, false, &messages, &[]);
+
+        let developer = |text: &str| json!({ "role": "developer", "content": [{ "type": "input_text", "text": text }] });
+        assert_eq!(body["input"][0], developer("First."));
+        assert_eq!(body["input"][1], developer("Second."));
+        assert_eq!(body["input"][2]["role"], "user");
     }
 
     #[test]
