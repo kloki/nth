@@ -346,6 +346,26 @@ fn a_tiny_terminal_draws_an_empty_picker_without_overflow() {
 }
 
 #[test]
+fn a_paste_into_the_session_picker_filters_it() {
+    let mut app = test_app();
+    let wanted = crate::session_picker::tests::summary("unrelated", 100);
+    let id = wanted.id;
+    let mut picker = crate::session_picker::SessionPicker::new(uuid::Uuid::new_v4());
+    picker.load(Ok(vec![
+        crate::session_picker::tests::summary("newest", 1),
+        wanted,
+    ]));
+    app.input = Input::SessionPicker(picker);
+
+    app.on_terminal(TermEvent::Paste(format!("{id}\n")));
+
+    let Input::SessionPicker(picker) = &app.input else {
+        panic!("the picker stays open");
+    };
+    assert_eq!(picker.chosen(), Some(id));
+}
+
+#[test]
 fn a_tiny_terminal_draws_a_question_without_overflow() {
     use crate::question::tests::{panel, question};
 
