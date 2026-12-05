@@ -281,8 +281,10 @@ impl Tool for Bash {
                 true => Tee::create(&ctx.monitors, self.bounds.log_bytes).await,
                 false => None,
             };
-            // Streamed before it is kept, so the chat shows all of it
-            // while the model is shown its ends.
+            // The chat is shown all of it, the model its ends. Each chunk
+            // is kept (and teed) before it is streamed: an Esc that cuts a
+            // receive blocked on the chat's channel short then loses lines
+            // only from the chat, never from the model's result.
             let mut shown = Shown::new(&ctx.output, max_chars, tee);
             let timeout = Duration::from_millis(limit.ms);
             // Heeding the cancel lets the session loop wait for this call

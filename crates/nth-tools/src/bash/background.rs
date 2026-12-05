@@ -38,10 +38,10 @@ pub(super) const BOUNDS: Bounds = Bounds {
     log_bytes: 100 * MIB,
 };
 
-/// `100 MB` for a whole number of them, else the bytes.
+/// `100 MiB` for a whole number of them, else the bytes.
 fn size(bytes: u64) -> String {
     match bytes >= MIB && bytes.is_multiple_of(MIB) {
-        true => format!("{} MB", bytes / MIB),
+        true => format!("{} MiB", bytes / MIB),
         false => format!("{bytes} bytes"),
     }
 }
@@ -187,9 +187,10 @@ pub(super) struct Moved {
     pub(super) log_note: String,
 }
 
-/// Moves `running` to the background as a quiet monitor within `bounds`. `shown` is what the model was shown of its output,
-/// for a log the tee could not write. `None` when there is no front-end to
-/// hear from it any more; the command is then killed.
+/// Moves `running` to the background as a quiet monitor within `bounds`.
+/// `shown` is what the model was shown of its output, for a log the tee
+/// could not write. `None` when there is no front-end to hear from it any
+/// more; the command is then killed.
 pub(super) async fn hand_off(
     monitors: &Monitors,
     description: &str,
@@ -422,7 +423,7 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("as monitor 1 "), "{out}");
-        assert!(out.contains("logs/1.log, up to 100 MB"), "{out}");
+        assert!(out.contains("logs/1.log, up to 100 MiB"), "{out}");
         assert!(out.contains("do not sleep or poll"), "{out}");
 
         let seen = until_ended(&mut f.events).await;
@@ -578,8 +579,8 @@ mod tests {
     }
 
     #[test]
-    fn a_cap_reads_in_mb_when_whole() {
-        assert_eq!(size(100 * MIB), "100 MB");
+    fn a_cap_reads_in_mib_when_whole() {
+        assert_eq!(size(100 * MIB), "100 MiB");
         assert_eq!(size(MIB + 1), "1048577 bytes");
     }
 
@@ -600,23 +601,59 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_agent_without_the_monitor_tools_has_the_command_killed() {
-        let mut f = fixture();
-        f.ctx.agent = Some(nth_context::Agent {
+    /// A primary agent allowed `tools` (every one for `None`) but `denied`.
+    fn agent(tools: Option<&[&str]>, denied: &[&str]) -> nth_context::Agent {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        nth_context::Agent {
             name: "builder".into(),
             mode: nth_context::agents::Mode::Primary,
             description: None,
             prompt: None,
-            tools: None,
-            denied: vec![monitor::STOP_NAME.into()],
+            tools: tools.map(names),
+            denied: names(denied),
             model: None,
             clerk: false,
             hidden: false,
             path: None,
             source: nth_context::agents::Source::Builtin,
             root: None,
-        });
+        }
+    }
+
+    #[test]
+    fn only_an_agent_with_both_monitor_tools_can_move_a_command() {
+        let mut f = fixture();
+        assert!(crate::bash::can_move(&f.ctx), "no agent: every tool");
+        let cases = [
+            (agent(None, &[]), true),
+            (agent(None, &[monitor::NAME]), false),
+            (agent(None, &[monitor::STOP_NAME]), false),
+            (agent(Some(&["bash", "read"]), &[]), false),
+            (agent(Some(&["bash", monitor::NAME]), &[]), false),
+            (
+                agent(Some(&["bash", monitor::NAME, monitor::STOP_NAME]), &[]),
+                true,
+            ),
+        ];
+        for (agent, moves) in cases {
+            let (tools, denied) = (agent.tools.clone(), agent.denied.clone());
+            f.ctx.agent = Some(agent);
+            assert_eq!(
+                crate::bash::can_move(&f.ctx),
+                moves,
+                "{tools:?} but {denied:?}"
+            );
+        }
+        assert!(
+            !crate::bash::can_move(&ToolContext::new(f.dir.path().to_path_buf())),
+            "no front-end"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_the_monitor_tools_has_the_command_killed() {
+        let mut f = fixture();
+        f.ctx.agent = Some(agent(None, &[monitor::STOP_NAME]));
         let out = call(
             &quick(300),
             &f.ctx,
