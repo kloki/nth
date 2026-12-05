@@ -43,6 +43,10 @@ struct Cli {
     /// Pick up the most recently used session instead of starting a new one
     #[arg(short = 'c', long = "continue")]
     resume: bool,
+    /// Send this prompt once the chat opens, as if typed; `-` reads it
+    /// from stdin, so `git diff | nth -p -` works
+    #[arg(short = 'p', long)]
+    prompt: Option<String>,
     /// The model to run on, as provider/model; overrides the config's.
     /// Global, so `nth run --model x` and `NTH_MODEL=x nth config` mean the
     /// same as `nth --model x`: one place applies it for every subcommand.
@@ -175,7 +179,7 @@ enum Command {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        None => chat::start(cli.resume, cli.config, cli.model).await,
+        None => chat::start(cli.resume, cli.prompt, cli.config, cli.model).await,
         Some(command) => dispatch(command, cli.config, cli.model).await,
     };
     match result {
@@ -279,6 +283,22 @@ mod tests {
         let unanswered = anyhow::Error::from(nth_session::Error::Unanswered);
         assert_eq!(failure(&unanswered), ExitCode::from(130));
         assert_eq!(failure(&anyhow::anyhow!("boom")), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn the_chat_takes_a_startup_prompt_and_run_does_not() {
+        let cli = Cli::try_parse_from(["nth", "-p", "x"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("x"));
+        assert!(cli.command.is_none() && !cli.resume);
+        let cli = Cli::try_parse_from(["nth", "--prompt", "x"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("x"));
+        let cli = Cli::try_parse_from(["nth", "-c", "-p", "x"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("x"));
+        assert!(cli.resume);
+        let cli = Cli::try_parse_from(["nth", "-p", "-"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("-"));
+        assert!(Cli::try_parse_from(["nth", "run", "-p", "x"]).is_err());
+        assert!(Cli::try_parse_from(["nth", "run", "--prompt", "x", "y"]).is_err());
     }
 
     #[test]

@@ -95,13 +95,15 @@ pub struct PreparedRuntime {
 pub type Reload = Arc<dyn Fn(Session) -> BoxFuture<'static, Result<PreparedRuntime>> + Send + Sync>;
 
 /// What the chat runs with beyond a runtime: the accounts `/connect` signs
-/// in to and how `/resume` prepares another runtime.
+/// in to, how `/resume` prepares another runtime and what to send at start.
 pub struct Settings {
     /// What `/connect` signs in to ChatGPT through.
     pub chatgpt: nth_auth::ChatGpt,
     /// What `/resume` prepares another session's repository runtime with;
     /// without one, a resumed session keeps the current runtime.
     pub loader: Option<Reload>,
+    /// Sent as if typed once the chat is on screen: `nth -p`.
+    pub startup_prompt: Option<String>,
 }
 
 /// Runs the chat on `runtime` until the user quits, saving its session and
@@ -115,11 +117,17 @@ pub async fn run(
     subagents: Subagents,
     subagent_rx: mpsc::Receiver<SubagentEvent>,
     store: Store,
-    Settings { chatgpt, loader }: Settings,
+    Settings {
+        chatgpt,
+        loader,
+        startup_prompt,
+    }: Settings,
 ) -> Result<()> {
     // Without this check, piped or tty-less runs would write setup escape
-    // codes into the pipe and then fail on raw mode.
-    if !stdin().is_terminal() || !stdout().is_terminal() {
+    // codes into the pipe and then fail on raw mode. Keys need no terminal
+    // on stdin: once `nth -p -` has read a pipe there, crossterm reads them
+    // from /dev/tty, which a run without a controlling terminal cannot open.
+    if !stdout().is_terminal() || !(stdin().is_terminal() || controlling_terminal()) {
         bail!("the interactive chat needs a terminal; use `nth run` for scripted use");
     }
     // Without a data directory, prompts are still recalled for this run.
@@ -138,6 +146,7 @@ pub async fn run(
         reload: loader,
         history,
         llm_usage,
+        startup_prompt,
         ..app::AppConfig::new(runtime, subagents, subagent_rx)
     });
     let result = app
@@ -154,4 +163,9 @@ pub async fn run(
         checkers.lsp.shutdown().await;
     }
     result
+}
+
+/// Whether the process has a terminal to read keys from besides stdin.
+fn controlling_terminal() -> bool {
+    std::fs::File::open("/dev/tty").is_ok()
 }
