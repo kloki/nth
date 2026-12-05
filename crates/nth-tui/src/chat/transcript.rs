@@ -404,20 +404,22 @@ impl Transcript {
     }
 
     /// Undoes a turn the user stopped before the model answered: the
-    /// first prompt row from `at` on goes, and so does what the model
-    /// streamed after it that the session did not keep (thinking, blank
-    /// text, a retry). Notices stay, as they do in the history. Whether
-    /// there was a prompt row to take.
+    /// prompt row at `at` goes, and so does what the model streamed after
+    /// it that the session did not keep (thinking, blank text, a retry).
+    /// Notices stay, as they do in the history. Whether `at` held a prompt
+    /// row to take.
     pub fn take_back(&mut self, at: usize) -> bool {
-        let Some(row) = self.items[at.min(self.items.len())..]
-            .iter()
-            .position(|item| matches!(item.entry, Entry::User(_)))
-            .map(|row| at + row)
-        else {
+        if !matches!(
+            self.items.get(at),
+            Some(Item {
+                entry: Entry::User(_),
+                ..
+            })
+        ) {
             return false;
-        };
+        }
         self.revision = self.revision.wrapping_add(1);
-        let after = self.items.split_off(row);
+        let after = self.items.split_off(at);
         self.items.extend(after.into_iter().skip(1).filter(|item| {
             !matches!(
                 item.entry,

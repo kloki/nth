@@ -299,6 +299,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quitting_before_the_model_answers_keeps_the_prompt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path());
+        let session = Session::new("glm", "/repo".into());
+        let id = session.id;
+        let hang = Arc::new(Scripted::hang());
+        let mut config = AppConfig::test(session, hang.clone());
+        config.store = Some(store.clone());
+        let mut app = App::new(config);
+        app.prompt.insert_str("go");
+        app.submit();
+        hang.asked.notified().await;
+
+        app.stop_background_for_exit().await;
+
+        assert!(app.exit_notes.is_empty(), "{:?}", app.exit_notes);
+        let saved = store.load(id).await.expect("saved");
+        assert_eq!(
+            saved.messages.last(),
+            Some(&Message::User("go".into())),
+            "nothing is left to give it back to, so `nth -c` continues it"
+        );
+    }
+
+    #[tokio::test]
     async fn quitting_starts_nothing_queued_behind_the_turn() {
         let session = Session::new("glm", "/repo".into());
         let mut app = app_on(session, Arc::new(Scripted::default()));

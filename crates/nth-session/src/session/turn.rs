@@ -1334,6 +1334,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_compaction_after_an_overflow_keeps_the_prompt() {
+        use crate::agent_loop::tests::{Failure, Reply, Scripted};
+
+        let mut session = Session::new("glm-5.3", "/repo".into());
+        session.env.compaction = crate::Compaction {
+            auto: true,
+            reserved: 0,
+            preserve: 40,
+        };
+        session.set_limits(Some(10_000), Some(2_000));
+        session.messages.push(Message::User("old question".into()));
+        session.messages.push(answer(&"x".repeat(400)));
+        let mut provider = Scripted::script(vec![
+            Reply::Refused(Failure::Overflow),
+            Reply::Events(vec![StreamEvent::TextDelta("the summary".into())]),
+        ]);
+        provider.then = Some(Reply::Hangs(Vec::new()));
+
+        let result = interrupted(
+            &mut session,
+            "go",
+            &provider,
+            Some(|event| matches!(event, Event::Compacted { .. })),
+        )
+        .await;
+
+        assert!(matches!(result, Err(Error::Interrupted)), "{result:?}");
+        assert!(!session.take_back());
+    }
+
+    #[tokio::test]
     async fn a_prompt_rewrites_a_system_prompt_from_another_day() {
         let mut session = Session::new("glm-5.3", "/repo".into());
         let current = session.messages[0].clone();

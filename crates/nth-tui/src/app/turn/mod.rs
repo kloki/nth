@@ -54,8 +54,8 @@ impl Ended {
 }
 
 /// The prompt you typed that started the running turn, as the chat shows
-/// it, the chat's length before its row, and whether the turn task may
-/// still take it back.
+/// it, its row in the chat, and whether the turn task may still take it
+/// back.
 #[derive(Debug)]
 pub(super) struct Yours {
     text: String,
@@ -352,16 +352,17 @@ impl App {
         if let Some(notices) = &notices {
             self.chat.transcript.push_user(notices.clone());
         }
-        // A skill is filled in from what you typed, maybe running
-        // commands; sending it again would run them again.
-        self.yours = (typed && skill.is_none() && !text.is_empty()).then(|| Yours {
-            text: text.clone(),
-            row: self.chat.transcript.len(),
-            give_back: Arc::new(AtomicBool::new(true)),
-        });
         if !text.is_empty() {
             self.chat.transcript.push_user(text.clone());
         }
+        // A skill is filled in from what you typed, maybe running
+        // commands; sending it again would run them again. The prompt's
+        // row is the last one `push_user` added.
+        self.yours = (typed && skill.is_none() && !text.is_empty()).then(|| Yours {
+            text: text.clone(),
+            row: self.chat.transcript.len().saturating_sub(1),
+            give_back: Arc::new(AtomicBool::new(true)),
+        });
         self.chat.jump_bottom();
         self.plan.view.turn_started();
         self.busy_since = Some(Instant::now());
@@ -510,7 +511,10 @@ impl App {
     }
 
     /// Quitting stops the turn as Esc does, but leaves no input to give
-    /// its prompt back to, so the session keeps it for `nth -c`.
+    /// its prompt back to, so the session keeps it for `nth -c`. After an
+    /// Esc, the task may already have read the flag and taken the prompt
+    /// back; quitting then drops the input too, and the prompt is left
+    /// only in the prompt history, which up-arrow recalls.
     pub(super) fn keep_prompt(&self) {
         if let Some(yours) = &self.yours {
             yours.give_back.store(false, Ordering::SeqCst);
