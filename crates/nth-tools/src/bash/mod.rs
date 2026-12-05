@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use self::{
-    background::{Running, Tee},
+    background::{BOUNDS, Bounds, Running, Tee},
     rtk::Rtk,
 };
 use crate::{
@@ -62,18 +62,14 @@ impl Default for BashConfig {
     }
 }
 
-/// How long a command moved to the background may still run: as long as
-/// the longest monitor.
-const BACKGROUND_LIFETIME: Duration = Duration::from_millis(monitor::MAX_TIMEOUT_MS);
-
 pub struct Bash {
     config: BashConfig,
     /// Runs until the command exits or the call is dropped, whatever
     /// `timeout_ms` says.
     untimed: bool,
     rtk: Option<Rtk>,
-    /// How long a command moved to the background may still run.
-    lifetime: Duration,
+    /// How far a command moved to the background may go.
+    bounds: Bounds,
 }
 
 impl Default for Bash {
@@ -82,7 +78,7 @@ impl Default for Bash {
             config: BashConfig::default(),
             untimed: false,
             rtk: None,
-            lifetime: BACKGROUND_LIFETIME,
+            bounds: BOUNDS,
         }
     }
 }
@@ -140,7 +136,10 @@ impl Bash {
             .replace("{ms}", &limit.ms.to_string())
             .replace("{id}", &moved.id.to_string())
             .replace("{log_note}", &moved.log_note)
-            .replace("{minutes}", &(self.lifetime.as_secs() / 60).to_string())
+            .replace(
+                "{minutes}",
+                &(self.bounds.lifetime.as_secs() / 60).to_string(),
+            )
     }
 
     /// Why a command was killed at its timeout, where it could not move to
@@ -169,6 +168,18 @@ struct Args {
     /// moved to the background becomes.
     #[serde(default)]
     description: Option<String>,
+}
+
+/// Whether a command still running at its timeout can move to the
+/// background: a front-end hears from monitors, and the agent the session
+/// runs as may use the monitor tools the move names, so it is never told
+/// to stop one with a tool it lacks.
+fn can_move(ctx: &ToolContext) -> bool {
+    ctx.monitors.reaches_front_end()
+        && ctx
+            .agent
+            .as_ref()
+            .is_none_or(|agent| agent.allows(monitor::NAME) && agent.allows(monitor::STOP_NAME))
 }
 
 /// Models pass a directory to run in, which bash does not take: each
@@ -218,7 +229,7 @@ impl Tool for Bash {
             )
             .replace(
                 "{background_minutes}",
-                &(self.lifetime.as_secs() / 60).to_string(),
+                &(self.bounds.lifetime.as_secs() / 60).to_string(),
             );
         if self.rtk.is_some() {
             description.push_str(RTK_NOTE);
@@ -263,11 +274,11 @@ impl Tool for Bash {
                     .map_err(|e| format!("failed to start bash: {e}"))?;
             let mut stdout = child.stdout.take().ok_or("bash stdout is not piped")?;
 
-            // Moved to the background at its timeout, where a front-end
-            // hears from monitors; killed there otherwise, as in `nth run`.
-            let background = !self.untimed && ctx.monitors.reaches_front_end();
+            // Moved to the background at its timeout where it can be;
+            // killed there otherwise, as in `nth run`.
+            let background = !self.untimed && can_move(ctx);
             let tee = match background {
-                true => Tee::create(&ctx.monitors).await,
+                true => Tee::create(&ctx.monitors, self.bounds.log_bytes).await,
                 false => None,
             };
             // Streamed before it is kept, so the chat shows all of it
@@ -308,7 +319,7 @@ impl Tool for Bash {
                             &args.command,
                             running,
                             &out,
-                            self.lifetime,
+                            self.bounds,
                         )
                         .await;
                         // The front-end left as it timed out: killed, as

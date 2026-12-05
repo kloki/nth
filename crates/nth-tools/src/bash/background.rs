@@ -20,6 +20,32 @@ use crate::{
     process::{self, KillGroupOnDrop, Outcome, Receiver},
 };
 
+const MIB: u64 = 1024 * 1024;
+
+/// How far a command moved to the background may go.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Bounds {
+    /// How long it may still run after the move: as long as the longest
+    /// monitor.
+    pub(super) lifetime: Duration,
+    /// The most of its output its log keeps, the tee's included: a runaway
+    /// command must not fill the disk at its speed for half an hour.
+    pub(super) log_bytes: u64,
+}
+
+pub(super) const BOUNDS: Bounds = Bounds {
+    lifetime: Duration::from_millis(monitor::MAX_TIMEOUT_MS),
+    log_bytes: 100 * MIB,
+};
+
+/// `100 MB` for a whole number of them, else the bytes.
+fn size(bytes: u64) -> String {
+    match bytes >= MIB && bytes.is_multiple_of(MIB) {
+        true => format!("{} MB", bytes / MIB),
+        false => format!("{bytes} bytes"),
+    }
+}
+
 /// A command's output as it arrives, cleaned, in a file in the monitors'
 /// log folder from the start of the call. When the command moves to the
 /// background the file becomes its log, so the log has all of it, not only
@@ -34,7 +60,7 @@ pub(super) struct Tee {
 impl Tee {
     /// `None` without a front-end, which no command can move to, or when
     /// the file cannot be made: a command then moves with the ends kept.
-    pub(super) async fn create(monitors: &Monitors) -> Option<Self> {
+    pub(super) async fn create(monitors: &Monitors, log_bytes: u64) -> Option<Self> {
         let dir = monitors.log_dir()?;
         let made = tokio::task::spawn_blocking(move || {
             std::fs::create_dir_all(&dir)?;
@@ -48,7 +74,7 @@ impl Tee {
         .ok()?;
         let (file, path) = made.into_parts();
         Some(Self {
-            log: Log::new(File::from_std(file)),
+            log: Log::new(File::from_std(file), log_bytes),
             path,
         })
     }
@@ -59,29 +85,75 @@ impl Tee {
 }
 
 /// A backgrounded command's log: its output as it printed it, cleaned of
-/// escapes, then how it ended. One that fails to write is given up rather
-/// than ending the command.
+/// escapes, up to its cap, then how it ended. One that fails to write is
+/// given up rather than ending the command.
 struct Log {
     file: Option<File>,
     /// The last byte written did not end a line.
     line_open: bool,
+    written: u64,
+    cap: u64,
+    /// The cap was reached: what follows is read, so the command never
+    /// blocks on a full pipe and still reports its end, but not kept.
+    cut: bool,
 }
 
 impl Log {
-    fn new(file: File) -> Self {
+    fn new(file: File, cap: u64) -> Self {
         Self {
             file: Some(file),
             line_open: false,
+            written: 0,
+            cap,
+            cut: false,
+        }
+    }
+
+    /// A log that writes nothing, for one that could not be opened.
+    fn none() -> Self {
+        Self {
+            file: None,
+            line_open: false,
+            written: 0,
+            cap: 0,
+            cut: true,
         }
     }
 
     async fn write(&mut self, clean: &[u8]) {
+        if self.cut {
+            return;
+        }
+        let room = usize::try_from(self.cap.saturating_sub(self.written)).unwrap_or(usize::MAX);
+        if clean.len() <= room {
+            self.append(clean).await;
+            return;
+        }
+        // Back to the start of a character: the cleaner only emits whole
+        // ones, so the log stays valid UTF-8.
+        let mut end = room;
+        while end > 0 && clean[end] & 0xC0 == 0x80 {
+            end -= 1;
+        }
+        self.append(&clean[..end]).await;
+        self.cut = true;
+        let gap = if self.line_open { "\n" } else { "" };
+        let marker = format!(
+            "{gap}[… log cut at {}; output after this is discarded …]\n",
+            size(self.cap)
+        );
+        self.append(marker.as_bytes()).await;
+    }
+
+    /// Writes past the cap, for the cut's marker and the end.
+    async fn append(&mut self, bytes: &[u8]) {
         let Some(file) = &mut self.file else { return };
-        let Some(&last) = clean.last() else { return };
-        if file.write_all(clean).await.is_err() {
+        let Some(&last) = bytes.last() else { return };
+        if file.write_all(bytes).await.is_err() {
             self.file = None;
             return;
         }
+        self.written += bytes.len() as u64;
         self.line_open = last != b'\n';
     }
 
@@ -90,7 +162,7 @@ impl Log {
     /// log on the end notice could otherwise miss its last lines.
     async fn end(&mut self, end: MonitorEnd) {
         let gap = if self.line_open { "\n" } else { "" };
-        self.write(format!("{gap}[{end}]\n").as_bytes()).await;
+        self.append(format!("{gap}[{end}]\n").as_bytes()).await;
         if let Some(file) = &mut self.file {
             let _ = file.flush().await;
         }
@@ -115,8 +187,7 @@ pub(super) struct Moved {
     pub(super) log_note: String,
 }
 
-/// Moves `running` to the background as a quiet monitor that lives at most
-/// `lifetime` from now. `shown` is what the model was shown of its output,
+/// Moves `running` to the background as a quiet monitor within `bounds`. `shown` is what the model was shown of its output,
 /// for a log the tee could not write. `None` when there is no front-end to
 /// hear from it any more; the command is then killed.
 pub(super) async fn hand_off(
@@ -125,7 +196,7 @@ pub(super) async fn hand_off(
     command: &str,
     running: Running,
     shown: &str,
-    lifetime: Duration,
+    bounds: Bounds,
 ) -> Option<Moved> {
     let Running {
         child,
@@ -136,21 +207,19 @@ pub(super) async fn hand_off(
     } = running;
     let registered = monitors.register_quiet(description, command).await?;
     let path = registered.log.display().to_string();
-    let (log, log_note) = match into_log(tee, &registered.log, shown).await {
-        Ok((log, true)) => (log, format!("Its whole output goes to {path}.")),
+    let cap = size(bounds.log_bytes);
+    let (log, log_note) = match into_log(tee, &registered.log, shown, bounds.log_bytes).await {
+        Ok((log, true)) => (
+            log,
+            format!("Its output from its start goes to {path}, up to {cap}."),
+        ),
         Ok((log, false)) => (
             log,
             format!(
-                "Its output from now on goes to {path}, after the start and end of what it printed so far."
+                "Its output from now on goes to {path}, up to {cap}, after the start and end of what it printed so far."
             ),
         ),
-        Err(e) => (
-            Log {
-                file: None,
-                line_open: false,
-            },
-            format!("Its output is not logged: {e}."),
-        ),
+        Err(e) => (Log::none(), format!("Its output is not logged: {e}.")),
     };
     let moved = Moved {
         id: registered.id,
@@ -164,7 +233,7 @@ pub(super) async fn hand_off(
         stdout,
         guard,
         output,
-        lifetime,
+        bounds.lifetime,
     ));
     Some(moved)
 }
@@ -172,7 +241,7 @@ pub(super) async fn hand_off(
 /// The tee renamed to the monitor's log, and `true` for a log that has the
 /// whole output; or, when there is no tee to rename, a new log that starts
 /// with what the model was shown.
-async fn into_log(tee: Option<Tee>, log: &Path, shown: &str) -> io::Result<(Log, bool)> {
+async fn into_log(tee: Option<Tee>, log: &Path, shown: &str, cap: u64) -> io::Result<(Log, bool)> {
     if let Some(Tee { log: written, path }) = tee
         && written.file.is_some()
         && tokio::fs::rename(&path, log).await.is_ok()
@@ -181,7 +250,7 @@ async fn into_log(tee: Option<Tee>, log: &Path, shown: &str) -> io::Result<(Log,
         let _ = path.keep();
         return Ok((written, true));
     }
-    let mut fresh = Log::new(monitor::open_log(log).await?);
+    let mut fresh = Log::new(monitor::open_log(log).await?, cap);
     fresh.write(shown.as_bytes()).await;
     Ok((fresh, false))
 }
@@ -340,11 +409,12 @@ mod tests {
     async fn a_command_past_its_timeout_moves_to_the_background() {
         let mut f = fixture();
         let started = std::time::Instant::now();
-        let out = call(&quick(300), &f.ctx, "echo start; sleep 1; echo done").await;
+        let out = call(&quick(300), &f.ctx, "echo start; sleep 2; echo done").await;
 
         let out = out.expect("moved, not failed");
+        // Well past the timeout, well before the exit.
         assert!(
-            started.elapsed() < Duration::from_millis(900),
+            started.elapsed() < Duration::from_millis(1_500),
             "it waited for the exit"
         );
         assert!(
@@ -352,7 +422,7 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("as monitor 1 "), "{out}");
-        assert!(out.contains("logs/1.log"), "{out}");
+        assert!(out.contains("logs/1.log, up to 100 MB"), "{out}");
         assert!(out.contains("do not sleep or poll"), "{out}");
 
         let seen = until_ended(&mut f.events).await;
@@ -430,7 +500,10 @@ mod tests {
     async fn a_backgrounded_command_expires() {
         let mut f = fixture();
         let bash = Bash {
-            lifetime: Duration::from_millis(500),
+            bounds: Bounds {
+                lifetime: Duration::from_millis(500),
+                ..BOUNDS
+            },
             ..quick(300)
         };
         let out = call(&bash, &f.ctx, "sleep 30 & echo $! > pid; wait").await;
@@ -452,7 +525,7 @@ mod tests {
     async fn a_command_past_the_tool_ceiling_moves_to_the_background() {
         let mut f = fixture();
         f.ctx.tool_timeout = Some(BEFORE_CEILING + Duration::from_secs(1));
-        let args = json!({ "command": "echo early; sleep 1.5; echo late", "timeout_ms": 60_000, "description": "t" });
+        let args = json!({ "command": "echo early; sleep 3; echo late", "timeout_ms": 60_000, "description": "t" });
         let started = std::time::Instant::now();
         let out = tokio::time::timeout(DEADLINE, quick(60_000).call(args, &f.ctx))
             .await
@@ -460,7 +533,7 @@ mod tests {
 
         let out = out.expect("moved, not failed");
         assert!(
-            started.elapsed() < Duration::from_millis(1_400),
+            started.elapsed() < Duration::from_millis(2_000),
             "it waited for the exit"
         );
         assert!(
@@ -470,6 +543,100 @@ mod tests {
         let seen = until_ended(&mut f.events).await;
         assert_eq!(end(&seen), MonitorEnd::Exited(Some(0)));
         assert_eq!(log(&f, 1), "early\nlate\n[exited with code 0]\n");
+    }
+
+    /// A bash whose logs keep at most `bytes`.
+    fn capped(bytes: u64) -> Bash {
+        Bash {
+            bounds: Bounds {
+                log_bytes: bytes,
+                ..BOUNDS
+            },
+            ..quick(300)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_log_is_cut_at_its_cap_and_the_command_still_ends() {
+        let marker = "[… log cut at 20 bytes; output after this is discarded …]";
+        // Cut after the move, with output still to drain.
+        let mut f = fixture();
+        let out = call(&capped(20), &f.ctx, "sleep 0.6; seq 1 100000").await;
+        assert!(out.is_ok_and(|out| out.contains("up to 20 bytes")));
+        let seen = until_ended(&mut f.events).await;
+        assert_eq!(end(&seen), MonitorEnd::Exited(Some(0)));
+        let expected = format!("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n{marker}\n[exited with code 0]\n");
+        assert_eq!(log(&f, 1), expected);
+
+        // Cut by the tee, before the move: nothing is written after it.
+        let mut f = fixture();
+        let out = call(&capped(20), &f.ctx, "seq 1 100; sleep 0.6; echo late").await;
+        assert!(out.is_ok_and(|out| out.contains("monitor 1")));
+        let seen = until_ended(&mut f.events).await;
+        assert_eq!(end(&seen), MonitorEnd::Exited(Some(0)));
+        assert_eq!(log(&f, 1), expected);
+    }
+
+    #[test]
+    fn a_cap_reads_in_mb_when_whole() {
+        assert_eq!(size(100 * MIB), "100 MB");
+        assert_eq!(size(MIB + 1), "1048577 bytes");
+    }
+
+    #[tokio::test]
+    async fn a_cut_never_splits_a_character() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cut.log");
+        let file = File::create(&path).await.expect("create");
+        // `€` takes bytes 2 to 4, across the cap of 3.
+        let mut log = Log::new(file, 3);
+        log.write("a€b".as_bytes()).await;
+        log.write(b"more").await;
+        log.end(MonitorEnd::Exited(Some(0))).await;
+        let written = std::fs::read_to_string(&path).expect("valid UTF-8");
+        assert_eq!(
+            written,
+            "a\n[… log cut at 3 bytes; output after this is discarded …]\n[exited with code 0]\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_the_monitor_tools_has_the_command_killed() {
+        let mut f = fixture();
+        f.ctx.agent = Some(nth_context::Agent {
+            name: "builder".into(),
+            mode: nth_context::agents::Mode::Primary,
+            description: None,
+            prompt: None,
+            tools: None,
+            denied: vec![monitor::STOP_NAME.into()],
+            model: None,
+            clerk: false,
+            hidden: false,
+            path: None,
+            source: nth_context::agents::Source::Builtin,
+            root: None,
+        });
+        let out = call(
+            &quick(300),
+            &f.ctx,
+            "sleep 30 & echo $! > pid; echo start; wait",
+        )
+        .await;
+
+        let out = out.expect_err("killed");
+        assert!(
+            out.starts_with("command terminated after exceeding timeout 300 ms"),
+            "{out}"
+        );
+        assert!(out.ends_with("\n\nstart\n"), "{out}");
+        let pid = std::fs::read_to_string(f.dir.path().join("pid")).expect("pid file");
+        assert_process_gone(&pid).await;
+        assert!(
+            f.events.try_recv().is_err(),
+            "nothing moved to the background"
+        );
+        assert!(logs(&f).is_empty(), "{:?}", logs(&f));
     }
 
     #[tokio::test]

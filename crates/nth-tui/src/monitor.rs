@@ -105,7 +105,7 @@ impl MonitorView {
         ];
         if self.quiet {
             lines.push(Line::styled(
-                "moved here from bash at its timeout; the model hears only how it ends",
+                "moved here from bash at its time limit; the model hears only how it ends",
                 dim,
             ));
         }

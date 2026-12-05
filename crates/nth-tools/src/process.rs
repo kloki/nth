@@ -365,7 +365,9 @@ pub(crate) async fn run_or_release(
 /// Reads the command's output until bash exits, its timeout or its stop.
 /// The timeout is an arm of the loop rather than a wrapper around it, so
 /// it never cuts a `receive` short: a command handed back running must
-/// not lose output its receiver was halfway through writing down.
+/// not lose output its receiver was halfway through writing down. A stop
+/// does cut one short, as one waiting on a full front-end channel: the
+/// command is killed then, so nothing is handed on that could miss it.
 async fn wait(
     child: &mut Child,
     stdout: &mut (impl AsyncRead + Unpin),
@@ -397,7 +399,11 @@ async fn wait(
             },
             read = stdout.read(chunk), if open => match read {
                 Ok(0) => open = false,
-                Ok(n) => receiver.receive(&chunk[..n]).await,
+                Ok(n) => tokio::select! {
+                    biased;
+                    () = &mut stop => return Outcome::Stopped,
+                    () = receiver.receive(&chunk[..n]) => {}
+                },
                 Err(e) => return Outcome::Failed(e),
             },
         }
@@ -740,6 +746,41 @@ pub(crate) mod tests {
         );
         let yes = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
         assert_process_gone(&yes).await;
+    }
+
+    /// Takes the first output, then blocks as a full front-end channel does.
+    struct Blocks(std::sync::Arc<tokio::sync::Notify>);
+
+    impl Receiver for Blocks {
+        fn receive(&mut self, _: &[u8]) -> impl Future<Output = ()> + Send {
+            self.0.notify_one();
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_cuts_a_blocked_receive_short() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut child = shell("sleep 30 & echo $! > pid; echo hi; wait", dir.path(), "")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let mut stdout = child.stdout.take().expect("piped");
+        let received = std::sync::Arc::new(tokio::sync::Notify::new());
+        let stop = {
+            let received = received.clone();
+            async move { received.notified().await }
+        };
+        let mut blocks = Blocks(received);
+        let outcome = tokio::time::timeout(
+            DEADLINE,
+            run_to_exit(&mut child, &mut stdout, None, stop, &mut blocks),
+        )
+        .await
+        .expect("the stop came through");
+        assert!(matches!(outcome, Outcome::Stopped), "{outcome:?}");
+        let pid = std::fs::read_to_string(dir.path().join("pid")).expect("pid file");
+        assert_process_gone(&pid).await;
     }
 
     #[tokio::test]

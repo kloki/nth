@@ -29,6 +29,11 @@ use crate::{
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
+/// The tool's name, and its stop's: bash moves a command to the background
+/// only for an agent that may use both.
+pub(crate) const NAME: &str = "monitor";
+pub(crate) const STOP_NAME: &str = "monitor_stop";
+
 /// The longest a monitor runs, and a bash command moved to the background.
 pub(crate) const MAX_TIMEOUT_MS: u64 = 1_800_000;
 
@@ -52,7 +57,7 @@ struct Args {
 impl Tool for Monitor {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "monitor",
+            name: NAME,
             description: include_str!("description.txt").into(),
             parameters: json!({
                 "type": "object",
@@ -557,7 +562,7 @@ struct StopArgs {
 impl Tool for MonitorStop {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "monitor_stop",
+            name: STOP_NAME,
             description: include_str!("stop.txt").into(),
             parameters: json!({
                 "type": "object",
