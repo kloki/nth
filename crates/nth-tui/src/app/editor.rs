@@ -5,7 +5,11 @@
 //! terminal, so a turn or a monitor never stalls on a full channel; it
 //! only stops drawing.
 
-use std::{io, path::PathBuf, process::ExitStatus};
+use std::{
+    io::{self, IsTerminal},
+    path::PathBuf,
+    process::ExitStatus,
+};
 
 use tokio::task::JoinError;
 
@@ -208,13 +212,23 @@ fn editor() -> String {
 /// Runs `editor` on `path` through the shell, as git does, so an editor
 /// with arguments such as `code --wait` works.
 async fn run_editor(editor: &str, path: &std::path::Path) -> io::Result<ExitStatus> {
-    tokio::process::Command::new("sh")
+    let mut command = tokio::process::Command::new("sh");
+    command
         .arg("-c")
         .arg(format!("{editor} \"$1\""))
         .arg("nth")
-        .arg(path)
-        .status()
-        .await
+        .arg(path);
+    // After `nth -p -` stdin is the pipe it read to its end, where an
+    // editor would find no keys; the chat reads its own from the terminal.
+    if !io::stdin().is_terminal()
+        && let Ok(tty) = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+    {
+        command.stdin(tty);
+    }
+    command.status().await
 }
 
 #[cfg(test)]

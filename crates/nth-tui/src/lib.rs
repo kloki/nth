@@ -94,14 +94,23 @@ pub struct PreparedRuntime {
 /// repository: what the chat started on came through the same steps.
 pub type Reload = Arc<dyn Fn(Session) -> BoxFuture<'static, Result<PreparedRuntime>> + Send + Sync>;
 
+/// Whether the chat reads keys from `/dev/tty` when stdin is not a
+/// terminal, as `nth -p -` leaves it. crossterm opens `/dev/tty` then on
+/// every Unix, but only Linux's epoll can wait on it; macOS's kqueue cannot
+/// without crossterm's `use-dev-tty`, so there the chat would die on its
+/// first key.
+pub const KEYS_FROM_DEV_TTY: bool = cfg!(target_os = "linux");
+
 /// What the chat runs with beyond a runtime: the accounts `/connect` signs
-/// in to and how `/resume` prepares another runtime.
+/// in to, how `/resume` prepares another runtime and what to send at start.
 pub struct Settings {
     /// What `/connect` signs in to ChatGPT through.
     pub chatgpt: nth_auth::ChatGpt,
     /// What `/resume` prepares another session's repository runtime with;
     /// without one, a resumed session keeps the current runtime.
     pub loader: Option<Reload>,
+    /// Sent as if typed once the chat is on screen: `nth -p`.
+    pub startup_prompt: Option<String>,
 }
 
 /// Runs the chat on `runtime` until the user quits, saving its session and
@@ -115,11 +124,19 @@ pub async fn run(
     subagents: Subagents,
     subagent_rx: mpsc::Receiver<SubagentEvent>,
     store: Store,
-    Settings { chatgpt, loader }: Settings,
+    Settings {
+        chatgpt,
+        loader,
+        startup_prompt,
+    }: Settings,
 ) -> Result<()> {
     // Without this check, piped or tty-less runs would write setup escape
-    // codes into the pipe and then fail on raw mode.
-    if !stdin().is_terminal() || !stdout().is_terminal() {
+    // codes into the pipe and then fail on raw mode. Keys need no terminal
+    // on stdin where crossterm reads them from /dev/tty instead (once
+    // `nth -p -` has read a pipe there), which a run without a controlling
+    // terminal cannot open.
+    let keys = stdin().is_terminal() || (KEYS_FROM_DEV_TTY && controlling_terminal());
+    if !stdout().is_terminal() || !keys {
         bail!("the interactive chat needs a terminal; use `nth run` for scripted use");
     }
     // Without a data directory, prompts are still recalled for this run.
@@ -138,6 +155,7 @@ pub async fn run(
         reload: loader,
         history,
         llm_usage,
+        startup_prompt,
         ..app::AppConfig::new(runtime, subagents, subagent_rx)
     });
     let result = app
@@ -154,4 +172,9 @@ pub async fn run(
         checkers.lsp.shutdown().await;
     }
     result
+}
+
+/// Whether the process has a terminal to read keys from besides stdin.
+fn controlling_terminal() -> bool {
+    std::fs::File::open("/dev/tty").is_ok()
 }

@@ -297,6 +297,9 @@ pub struct App {
     opener: fn(&str) -> std::io::Result<()>,
     /// Where ctrl+g writes the copy your editor opens.
     editor_dir: PathBuf,
+    /// `nth -p`'s prompt, sent as if typed once the first frame is drawn;
+    /// taken then, so it is sent once.
+    startup_prompt: Option<String>,
     /// ctrl+g asked for the editor, on this target; the loop opens it
     /// after this step.
     pending_editor: Option<editor::Target>,
@@ -349,6 +352,9 @@ pub struct AppConfig {
     pub opener: fn(&str) -> std::io::Result<()>,
     /// Where ctrl+g writes the copy your editor opens.
     pub editor_dir: PathBuf,
+    /// A prompt to send as if typed once the chat has drawn its first
+    /// frame: `nth -p`.
+    pub startup_prompt: Option<String>,
 }
 
 impl AppConfig {
@@ -371,6 +377,7 @@ impl AppConfig {
             clipboard: crate::terminal::copy,
             opener: nth_auth::open_browser,
             editor_dir: std::env::temp_dir().join("nth"),
+            startup_prompt: None,
         }
     }
 }
@@ -498,6 +505,7 @@ impl App {
             clipboard,
             opener,
             editor_dir,
+            startup_prompt,
         } = config;
         let session = &runtime.session;
         let (monitor_tx, monitor_rx) = mpsc::channel(256);
@@ -604,6 +612,7 @@ impl App {
             clipboard,
             opener,
             editor_dir,
+            startup_prompt,
             pending_editor: None,
             editing: None,
             editor: Job::default(),
@@ -712,6 +721,14 @@ impl App {
             }
             if !self.is_editing() {
                 screen.draw(self)?;
+            }
+            // After the first frame, so the chat it lands in is on screen,
+            // a resumed session's transcript included; through `submit`, so
+            // a `/skill`, a `!command` and the take-back work as typed.
+            if let Some(text) = self.startup_prompt.take() {
+                self.prompt.set_entry(&text);
+                self.submit();
+                continue;
             }
             let ticking = self.is_busy()
                 || self.running_monitors() > 0

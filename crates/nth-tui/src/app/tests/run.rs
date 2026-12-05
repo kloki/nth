@@ -334,3 +334,62 @@ async fn quit_mid_turn_saves_the_session() {
         saved.messages
     );
 }
+
+#[tokio::test]
+async fn a_startup_prompt_is_sent_once_as_if_typed() {
+    let provider = Arc::new(Scripted::replying([super::Reply::text("reviewed")]));
+    let mut config = AppConfig::test(Session::new("glm", nowhere()), provider.clone());
+    config.startup_prompt = Some("review the diff".into());
+    let mut app = App::new(config);
+    drive(&mut app, |mut driver| async move {
+        driver.shows("reviewed").await;
+        // A key after the turn ended: a second send would have been drawn
+        // with it, since the loop takes them in order.
+        driver.type_text("next");
+        driver.shows("next").await;
+    })
+    .await
+    .0
+    .expect("runs");
+    let requests = provider.sent();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].contains(&Message::User("review the diff".into())));
+    assert_eq!(
+        app.prompt.text(),
+        "next",
+        "the startup prompt left the input"
+    );
+    assert!(app.startup_prompt.is_none());
+}
+
+#[tokio::test]
+async fn a_startup_prompt_continues_a_resumed_session() {
+    let provider = Arc::new(Scripted::replying([super::Reply::text("again")]));
+    let mut session = Session::new("glm", nowhere());
+    session.messages = vec![
+        Message::User("earlier".into()),
+        Message::Assistant(nth_protocol::AssistantMessage {
+            text: "answered".into(),
+            ..Default::default()
+        }),
+    ];
+    let mut config = AppConfig::test(session, provider.clone());
+    config.startup_prompt = Some("and now this".into());
+    let mut app = App::new(config);
+    drive(&mut app, |mut driver| async move {
+        driver.shows("again").await;
+    })
+    .await
+    .0
+    .expect("runs");
+    let requests = provider.sent();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let users: Vec<_> = requests[0]
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users, ["earlier", "and now this"]);
+}

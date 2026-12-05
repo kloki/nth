@@ -22,10 +22,10 @@ mod usage;
 mod work;
 mod worktree;
 
-use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use std::{ffi::OsString, path::PathBuf, process::ExitCode, sync::Arc};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 use nth_context::Paths;
 use nth_icons::icons;
 use owo_colors::OwoColorize;
@@ -43,11 +43,38 @@ struct Cli {
     /// Pick up the most recently used session instead of starting a new one
     #[arg(short = 'c', long = "continue")]
     resume: bool,
+    /// Send this prompt once the chat opens, as if typed; `-` reads it
+    /// from stdin, so `git diff | nth -p -` works (Linux only)
+    #[arg(short = 'p', long)]
+    prompt: Option<String>,
     /// The model to run on, as provider/model; overrides the config's.
     /// Global, so `nth run --model x` and `NTH_MODEL=x nth config` mean the
     /// same as `nth --model x`: one place applies it for every subcommand.
     #[arg(long, global = true, env = "NTH_MODEL")]
     model: Option<String>,
+}
+
+impl Cli {
+    /// Parses `args` as clap does, refusing `-p` beside a subcommand, which
+    /// would never send it. Not clap's `args_conflicts_with_subcommands`:
+    /// that also refuses the global `--config` and `--model` before one.
+    fn parse_args<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let matches = Self::command().try_get_matches_from(args)?;
+        let cli = Self::from_arg_matches(&matches)?;
+        if cli.prompt.is_some()
+            && let Some(name) = matches.subcommand_name()
+        {
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                format!("the subcommand '{name}' cannot be used with '--prompt <PROMPT>'"),
+            ));
+        }
+        Ok(cli)
+    }
 }
 
 #[derive(Subcommand)]
@@ -173,9 +200,9 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_args(std::env::args_os()).unwrap_or_else(|e| e.exit());
     let result = match cli.command {
-        None => chat::start(cli.resume, cli.config, cli.model).await,
+        None => chat::start(cli.resume, cli.prompt, cli.config, cli.model).await,
         Some(command) => dispatch(command, cli.config, cli.model).await,
     };
     match result {
@@ -279,6 +306,40 @@ mod tests {
         let unanswered = anyhow::Error::from(nth_session::Error::Unanswered);
         assert_eq!(failure(&unanswered), ExitCode::from(130));
         assert_eq!(failure(&anyhow::anyhow!("boom")), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn the_chat_takes_a_startup_prompt_and_run_does_not() {
+        let cli = Cli::parse_args(["nth", "-p", "x"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("x"));
+        assert!(cli.command.is_none() && !cli.resume);
+        let cli = Cli::parse_args(["nth", "--prompt", "x"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("x"));
+        let cli = Cli::parse_args(["nth", "-c", "-p", "x"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("x"));
+        assert!(cli.resume);
+        let cli = Cli::parse_args(["nth", "-p", "-"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("-"));
+        assert!(Cli::parse_args(["nth", "run", "-p", "x"]).is_err());
+        assert!(Cli::parse_args(["nth", "run", "--prompt", "x", "y"]).is_err());
+    }
+
+    #[test]
+    fn a_startup_prompt_beside_a_subcommand_is_an_error() {
+        for args in [
+            &["nth", "-p", "x", "run", "y"][..],
+            &["nth", "--prompt", "x", "models"],
+        ] {
+            let e = Cli::parse_args(args).err().expect("refused");
+            assert_eq!(e.kind(), ErrorKind::ArgumentConflict);
+        }
+        let cli = Cli::parse_args(["nth", "-p", "x"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("x"));
+        // The global flags still go before a subcommand, and -c beside one
+        // is ignored as before.
+        let cli = Cli::parse_args(["nth", "--model", "a/b", "-c", "run", "y"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Run { .. })));
+        assert_eq!(cli.model.as_deref(), Some("a/b"));
     }
 
     #[test]
