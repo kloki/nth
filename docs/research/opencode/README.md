@@ -4,8 +4,8 @@ Reference: https://github.com/anomalyco/opencode
 
 |                   |                                                        |
 | ----------------- | ------------------------------------------------------ |
-| **Pinned commit** | `80fb31ebb7e8dfa5c26fc51ca81da8e06b618a52`             |
-| **Pinned on**     | 2026-10-12                                             |
+| **Pinned commit** | `16ec6fb1a921503fb3090bd1598f81e9438e2660`             |
+| **Pinned on**     | 2026-12-04                                             |
 | **Local clone**   | `refs/opencode` (gitignored, created by `sync-ref.sh`) |
 
 All notes are written against the pinned commit. After a re-pin, notes
@@ -29,6 +29,7 @@ skill, which also moves the pin.
 | Date | Range | Report |
 | ---- | ----- | ------ |
 | 2026-10-12 | `03e6717..80fb31e` (v2 promotion) | [2026-10-12](changes/2026-10-12.md) |
+| 2026-12-04 | `80fb31e..16ec6fb` (Code Mode, automations, cli-rs) | [2026-12-04](changes/2026-12-04.md) |
 
 ## Coverage checklist
 
