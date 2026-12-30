@@ -107,7 +107,7 @@ The tab follows the newest line unless scrolled up, and keeps the last 2000 line
 
 ## Subagents
 
-The `task` tool starts a subagent: an agent nth-context found (`nth agents` lists them: opencode's `general` and `explore`, nth's `clerk`, plus your own `.claude/agents/*.md` and the like) on a session of its own, in the background. The call returns at once with the subagent's id, and the answer reaches the model as a notice when it is done, as a monitor's output does: between its steps, or waking it when idle. Each subagent gets its own tab, opened without being shown. The label is the name the model gave it, cut at 20 characters, behind `@`: `@ Atlas`, coloured by its state: blue while its turn runs, green once it answered, red when it was stopped or failed. While its turn runs, a one-character braille spinner stands in for the `@`, so the tab keeps its width.
+The `task` tool starts a subagent: an agent nth-context found (`nth agents` lists them: opencode's `general` and `explore`, nth's `clerk`, `experimenter` and `historian`, plus your own `.claude/agents/*.md` and the like) on a session of its own, in the background. The call returns at once with the subagent's id, and the answer reaches the model as a notice when it is done, as a monitor's output does: between its steps, or waking it when idle. Each subagent gets its own tab, opened without being shown. The label is the name the model gave it, cut at 20 characters, behind `@`: `@ Atlas`, coloured by its state: blue while its turn runs, green once it answered, red when it was stopped or failed. While its turn runs, a one-character braille spinner stands in for the `@`, so the tab keeps its width.
 
 ```
 Atlas · @explore · find how tabs open · running · 12s · 3 tool calls · 1 queued · zen/glm
