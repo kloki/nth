@@ -371,6 +371,7 @@ mod tests {
         assert_eq!(PLAIN.tool_icon("monitor_stop"), "&");
         assert_eq!(PLAIN.tool_icon("monitor_input"), "&");
         assert_eq!(PLAIN.tool_icon("work_todo"), "⊞");
+        assert_eq!(PLAIN.tool_icon("resume_session"), PLAIN.to);
         assert_eq!(PLAIN.tool_icon("mystery"), "•");
     }
 }

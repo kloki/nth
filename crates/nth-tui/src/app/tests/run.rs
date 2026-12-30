@@ -272,7 +272,7 @@ async fn the_model_moves_the_chat_and_the_question_is_answered_there() {
         super::Reply::text("it was faster"),
     ]));
     let mut config = AppConfig::test(Session::new("glm", nowhere()), provider);
-    let tool = nth_session::ResumeSession::new(Some(store.clone()), config.subagents.clone());
+    let tool = nth_session::ResumeSession::new(Some(store.clone()), None, config.subagents.clone());
     config.runtime.model_tools.push(Arc::new(tool));
     config.store = Some(store);
     let mut app = App::new(config);

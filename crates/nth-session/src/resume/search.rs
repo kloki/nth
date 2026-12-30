@@ -1,8 +1,9 @@
 //! Finding saved sessions by what they are called, where they ran and what
 //! was said in them.
 
-use std::cmp::Reverse;
+use std::{borrow::Cow, cmp::Reverse, path::Path};
 
+use nth_directories::expand_home;
 use nth_protocol::Message;
 use uuid::Uuid;
 
@@ -33,20 +34,47 @@ pub(crate) struct Hit {
     titled: bool,
 }
 
+/// A word of a query, in lowercase.
+struct Word {
+    text: String,
+    /// As a place is written: a leading `~` is the home directory.
+    place: String,
+}
+
+impl Word {
+    fn new(word: &str, home: Option<&Path>) -> Self {
+        // Completed directories end in one, and no place does.
+        let word = match word.trim_end_matches('/') {
+            "" => word,
+            word => word,
+        };
+        let place = expand_home(word, home).map(|path| path.display().to_string());
+        Self {
+            text: lower(word),
+            place: lower(place.as_deref().unwrap_or(word)),
+        }
+    }
+}
+
 impl Store {
     /// The sessions but `except` in which every word of `query` occurs, in
     /// any case: in the title, the place, or what you and the model said.
     /// Those whose title has every word come first, each group newest
-    /// first, at most `limit`. No words find every session. Files that
+    /// first, at most `limit`. A word that starts with `~` is a place in
+    /// `home`. No words find every session. Files that
     /// don't parse are left out, as [`Store::list`] does.
     pub(crate) async fn search(
         &self,
         query: &str,
+        home: Option<&Path>,
         except: Option<Uuid>,
         limit: usize,
     ) -> Result<Found, Error> {
         let dir = self.dir().to_path_buf();
-        let words: Vec<String> = query.split_whitespace().map(lower).collect();
+        let words: Vec<Word> = query
+            .split_whitespace()
+            .map(|word| Word::new(word, home))
+            .collect();
         tokio::task::spawn_blocking(move || {
             let mut hits = scan(&dir, |json| hit(json, &words, except))?;
             hits.sort_by_key(|hit| (!hit.titled, Reverse(hit.summary.updated_at)));
@@ -58,18 +86,19 @@ impl Store {
     }
 }
 
-fn hit(json: &[u8], words: &[String], except: Option<Uuid>) -> Option<Hit> {
+fn hit(json: &[u8], words: &[Word], except: Option<Uuid>) -> Option<Hit> {
     let summary = summary(json)?;
     if except == Some(summary.id) {
         return None;
     }
     let title = lower(&summary.title);
-    let titled = words.iter().all(|word| title.contains(word));
+    let titled = words.iter().all(|word| title.contains(&word.text));
     let origin = summary.origin.as_deref().unwrap_or(&summary.cwd);
     let place = lower(&format!("{}\n{}", summary.cwd.display(), origin.display()));
-    let missing: Vec<&String> = words
+    let missing: Vec<&str> = words
         .iter()
-        .filter(|word| !title.contains(*word) && !place.contains(*word))
+        .filter(|word| !title.contains(&word.text) && !place.contains(&word.place))
+        .map(|word| word.text.as_str())
         .collect();
     let snippet = match missing.is_empty() {
         true => None,
@@ -84,43 +113,86 @@ fn hit(json: &[u8], words: &[String], except: Option<Uuid>) -> Option<Hit> {
 
 /// A snippet of the message with the most of `words`, when the
 /// conversation has them all.
-fn said(json: &[u8], words: &[&String]) -> Option<String> {
+fn said(json: &[u8], words: &[&str]) -> Option<String> {
     let session: Session = serde_json::from_slice(json).ok()?;
     let mut unseen = words.to_vec();
-    let mut best: Option<(usize, &str)> = None;
+    let mut best: Option<(usize, Cow<str>)> = None;
     for text in session.messages.iter().filter_map(spoken) {
-        let folded = lower(text);
+        let folded = lower(&text);
         let has = words.iter().filter(|word| folded.contains(**word)).count();
-        if has > best.map_or(0, |(most, _)| most) {
+        unseen.retain(|word| !folded.contains(*word));
+        if has > best.as_ref().map_or(0, |(most, _)| *most) {
             best = Some((has, text));
         }
-        unseen.retain(|word| !folded.contains(*word));
     }
     let (_, text) = best.filter(|_| unseen.is_empty())?;
-    Some(snippet(text, words))
+    Some(snippet(&text, words))
 }
 
 /// What you or the model said in `message`, without what nth added to it
 /// for the model.
-fn spoken(message: &Message) -> Option<&str> {
-    let text = match message {
-        Message::Assistant(reply) => reply.text.as_str(),
-        Message::User(text) => {
-            let typed = text.strip_suffix(SHELL_PROMPT).unwrap_or(text);
-            let (_, typed) = split_notices(typed);
-            ["<system-reminder>\n", "<skill_content "]
-                .iter()
-                .filter_map(|added| typed.find(added))
-                .min()
-                .map_or(typed, |at| &typed[..at])
+fn spoken(message: &Message) -> Option<Cow<'_, str>> {
+    match message {
+        Message::Assistant(reply) => Some(Cow::Borrowed(&reply.text)),
+        Message::User(text) => Some(Cow::Owned(typed(text))),
+        _ => None,
+    }
+}
+
+/// The elements nth puts in a user message beside its notices.
+const ADDED: [(&str, &str); 2] = [
+    ("<system-reminder>", "</system-reminder>"),
+    ("<skill_content ", "</skill_content>"),
+];
+/// What nth puts between the parts of a message, and between two prompts
+/// it joined after a failed turn.
+const BREAK: &str = "\n\n";
+
+/// What you typed of a user message. A prompt after a failed turn joins the
+/// one before, so notices, reminders and [`SHELL_PROMPT`] may be anywhere
+/// in it, with your text around them. A tag that never closes is yours.
+fn typed(text: &str) -> String {
+    let mut typed = String::new();
+    let mut rest = text;
+    // Whether `rest` starts a part, where alone notices and the shell's
+    // prompt can be.
+    let mut starts = true;
+    while !rest.is_empty() {
+        if starts {
+            rest = split_notices(rest).1;
+            if let Some(after) = rest
+                .strip_prefix(SHELL_PROMPT)
+                .filter(|after| after.is_empty() || after.starts_with(BREAK))
+            {
+                rest = after;
+            }
         }
-        _ => return None,
-    };
-    (!text.trim().is_empty()).then_some(text)
+        let next = ADDED
+            .iter()
+            .filter_map(|(open, close)| Some((rest.find(open)?, *open, Some(*close))))
+            .chain(rest.find(BREAK).map(|at| (at, BREAK, None)))
+            .min_by_key(|(at, ..)| *at);
+        let Some((at, mark, close)) = next else {
+            typed.push_str(rest);
+            break;
+        };
+        typed.push_str(&rest[..at]);
+        let inside = &rest[at + mark.len()..];
+        let closed = close.and_then(|close| Some(inside.find(close)? + close.len()));
+        rest = match closed {
+            Some(end) => &inside[end..],
+            None => {
+                typed.push_str(mark);
+                inside
+            }
+        };
+        starts = closed.is_some() || close.is_none();
+    }
+    typed
 }
 
 /// `text` on one line around the first of `words` it has.
-fn snippet(text: &str, words: &[&String]) -> String {
+fn snippet(text: &str, words: &[&str]) -> String {
     let text = one_line(text);
     let at = words
         .iter()
@@ -195,7 +267,7 @@ mod tests {
     }
 
     async fn titles(store: &Store, query: &str) -> Vec<String> {
-        let found = store.search(query, None, 10).await.expect("searches");
+        let found = store.search(query, None, None, 10).await.expect("searches");
         found.hits.into_iter().map(|h| h.summary.title).collect()
     }
 
@@ -209,7 +281,10 @@ mod tests {
         ])
         .await;
 
-        let found = store.search("lexer", None, 10).await.expect("searches");
+        let found = store
+            .search("lexer", None, None, 10)
+            .await
+            .expect("searches");
 
         let shown: Vec<_> = found
             .hits
@@ -225,6 +300,19 @@ mod tests {
             ]
         );
         assert_eq!(found.more, 0);
+    }
+
+    #[tokio::test]
+    async fn the_snippet_is_from_the_message_with_the_most_of_the_words() {
+        let mut saved = session("look around", "an arena, maybe", 1);
+        for said in ["the arena beats a slab", "a slab then"] {
+            saved.messages.push(Message::User(said.into()));
+        }
+        let (store, _dir) = stored(&[saved]).await;
+        let found = store.search("arena slab", None, None, 1).await;
+        let found = found.expect("searches");
+        let snippet = found.hits[0].snippet.as_deref();
+        assert_eq!(snippet, Some("the arena beats a slab"));
     }
 
     #[tokio::test]
@@ -248,7 +336,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_nth_and_the_tools_said_is_not_searched() {
+    async fn what_the_tools_and_the_system_prompt_said_is_not_searched() {
         let mut saved = session("look around", "on it", 1);
         saved.messages.push(Message::System("zebra".into()));
         saved.messages.push(Message::Assistant(AssistantMessage {
@@ -261,12 +349,72 @@ mod tests {
         }));
         saved.messages.push(Message::tool_result("1", "zebra"));
         saved.messages.push(Message::User(
-            "<wakeup type=\"scheduled\">\nzebra\n</wakeup>\ncarry on\n\n<system-reminder>\nzebra\n</system-reminder>".into(),
+            "carry on\n\n<system-reminder>\nzebra\n</system-reminder>\n\nand then".into(),
         ));
         let (store, _dir) = stored(&[saved]).await;
 
         assert_eq!(titles(&store, "zebra").await, [""; 0]);
-        assert_eq!(titles(&store, "carry").await, ["look around"]);
+        let found = store.search("then", None, None, 1).await.expect("searches");
+        let snippet = found.hits[0].snippet.as_deref();
+        assert_eq!(snippet, Some("carry on and then"), "from what you typed");
+    }
+
+    #[test]
+    fn only_what_you_typed_is_left_of_a_message() {
+        let words = |text: &str| one_line(&typed(text));
+        let wakeup = "<wakeup type=\"scheduled\">\nwoke\n\nup\n</wakeup>";
+        let skill = "<skill_content name=\"fix\">\n# Skill\n\nbody\n</skill_content>\n";
+        let reminder = "<system-reminder>In plan mode</system-reminder>";
+        for (text, left) in [
+            (format!("{wakeup}\ngo"), "go"),
+            (format!("{wakeup}\n{wakeup}\ngo"), "go"),
+            (format!("go\n\n{reminder}"), "go"),
+            (format!("/fix it\n\n{skill}"), "/fix it"),
+            (SHELL_PROMPT.to_string(), ""),
+            (format!("go\n\n{SHELL_PROMPT}"), "go"),
+            // Joined after a failed turn.
+            (
+                format!("one\n\n{reminder}\n\n{wakeup}\n\ntwo\n\n{skill}\n\n{reminder}\n\nthree"),
+                "one two three",
+            ),
+            (format!("{SHELL_PROMPT}\n\ngo"), "go"),
+            (
+                format!("{SHELL_PROMPT}, he said"),
+                "The following tool was executed by the user, he said",
+            ),
+            // Yours: never closed, or only named.
+            ("why <system-reminder> é".into(), "why <system-reminder> é"),
+            ("<skill_content ".into(), "<skill_content"),
+            (
+                format!("a <skill_content b\n\n{reminder}"),
+                "a <skill_content b",
+            ),
+        ] {
+            assert_eq!(words(&text), left, "{text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_place_is_where_it_ran_or_started_with_home_as_a_tilde() {
+        let mut moved = session("moved", "", 2);
+        moved.cwd = "/home/me/repos/nth/.nth/worktrees/x".into();
+        moved.origin = Some("/home/me/Work/Started".into());
+        let mut other = session("other", "see ~/notes", 1);
+        other.cwd = "/srv/repos".into();
+        let (store, _dir) = stored(&[moved, other]).await;
+        let home = Some(Path::new("/home/me"));
+        for (query, expected) in [
+            ("started", vec!["moved"]),
+            ("~/repos/", vec!["moved"]),
+            ("~", vec!["moved", "other"]),
+            ("repos/", vec!["moved", "other"]),
+            ("~/notes", vec!["other"]),
+            ("/", vec!["moved", "other"]),
+        ] {
+            let found = store.search(query, home, None, 9).await.expect("searches");
+            let titles: Vec<_> = found.hits.iter().map(|h| &h.summary.title).collect();
+            assert_eq!(titles, expected, "{query:?}");
+        }
     }
 
     #[tokio::test]
@@ -276,7 +424,7 @@ mod tests {
         std::fs::write(dir.path().join("broken.json"), "{ lexer").expect("writes");
 
         let found = store
-            .search("lexer", Some(here.id), 10)
+            .search("lexer", None, Some(here.id), 10)
             .await
             .expect("searches");
 
@@ -289,7 +437,10 @@ mod tests {
         let sessions: Vec<_> = (0..5).map(|n| session("lexer", "", n)).collect();
         let (store, _dir) = stored(&sessions).await;
 
-        let found = store.search("lexer", None, 3).await.expect("searches");
+        let found = store
+            .search("lexer", None, None, 3)
+            .await
+            .expect("searches");
 
         let ids: Vec<_> = found.hits.iter().map(|h| h.summary.id).collect();
         assert_eq!(ids, [sessions[4].id, sessions[3].id, sessions[2].id]);
@@ -300,7 +451,7 @@ mod tests {
     async fn no_folder_finds_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::at(dir.path().join("none"));
-        let found = store.search("x", None, 3).await.expect("searches");
+        let found = store.search("x", None, None, 3).await.expect("searches");
         assert_eq!(found, Found::default());
     }
 
@@ -308,10 +459,10 @@ mod tests {
     fn a_snippet_is_cut_between_characters() {
         // `İ` lowercases to three bytes from two.
         let text = format!("{}\nNaïve {}", "İ🦀".repeat(80), "é".repeat(300));
-        let shown = snippet(&text, &[&"naïve".to_string()]);
+        let shown = snippet(&text, &["naïve"]);
         assert!(shown.starts_with('…') && shown.ends_with('…'), "{shown}");
         assert!(shown.contains(" Naïve é"), "{shown}");
         assert_eq!(shown.chars().count(), BEFORE + AFTER + 2);
-        assert_eq!(snippet("short", &[&"short".to_string()]), "short");
+        assert_eq!(snippet("short", &["short"]), "short");
     }
 }

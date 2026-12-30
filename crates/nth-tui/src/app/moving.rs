@@ -4,7 +4,7 @@
 //! meantime wins: the move is dropped, and its prompt with it.
 
 use nth_notify::Event;
-use nth_protocol::{Mode, Move, tool_names::WRITERS};
+use nth_protocol::{Mode, Move};
 use tokio::task::JoinError;
 use uuid::Uuid;
 
@@ -30,20 +30,38 @@ impl App {
             Some("you sent something")
         } else if !saved {
             Some("this session was not saved")
-        } else if self.inbox.wakes() {
-            Some("background news came in")
         } else {
             self.occupied()
         }
     }
 
-    /// What leaving the session now would cut off: background work, which
-    /// stops with it, or its plan in your editor.
+    /// What leaving the session now would cut off or lose: its background,
+    /// or what your editor has open.
     fn occupied(&self) -> Option<&'static str> {
-        if self.monitors.running() > 0 || self.subagents.running() > 0 {
-            Some("background work is running")
+        if let Some(background) = self.background() {
+            Some(background)
         } else if self.is_editing() {
             Some("your editor is open")
+        } else {
+            None
+        }
+    }
+
+    /// What of the background still has something to say to this session's
+    /// model. What runs is asked first: a subagent's answer is in the inbox
+    /// before it stops counting as running, so one that finishes between
+    /// the two is seen by the second. A monitor's end the app has not heard
+    /// yet counts too: it reaches the inbox only once heard.
+    ///
+    /// A pending wakeup is no part of it: with nothing running and nothing
+    /// waiting it has nothing to wake the model for, so it never keeps the
+    /// chat from moving.
+    pub(super) fn background(&self) -> Option<&'static str> {
+        if self.subagents.running() > 0 || self.monitors.running() > 0 || self.awaits_monitor_ends()
+        {
+            Some("background work is running")
+        } else if self.inbox.wakes() {
+            Some("background news came in")
         } else {
             None
         }
@@ -56,6 +74,10 @@ impl App {
     /// Reads the session `to` names in the background; `moved` switches to
     /// it.
     pub(super) fn start_move(&mut self, to: Move) {
+        // The end of the turn that asked started the next one.
+        if self.is_busy() {
+            return self.stay("another turn came first");
+        }
         // One you picked yourself is on its way.
         if self.session_loading.is_running() {
             return self.stay("you picked a session");
@@ -94,9 +116,6 @@ impl App {
                 return self.move_failed(failed);
             }
         };
-        if let Some(why) = self.occupied() {
-            return self.stay(why);
-        }
         let mut loaded = match loaded {
             Ok(loaded) => loaded,
             Err(e) => {
@@ -105,6 +124,12 @@ impl App {
                 return self.move_failed(failed);
             }
         };
+        if self.is_busy() {
+            return self.stay("another turn came first");
+        }
+        if let Some(why) = self.occupied() {
+            return self.stay(why);
+        }
         // Whatever the session was saved in, the model must not lift the
         // limits you put on it by moving there.
         let planning = self.limited();
@@ -149,8 +174,7 @@ impl App {
             .and_then(|name| self.context.agents.primary(name));
         self.selection.mode == Mode::Plan
             || agent.is_some_and(|agent| {
-                let [write, edit, patch, ..] = WRITERS;
-                [write, edit, patch, "bash"]
+                ["write", "edit", "apply_patch", "bash"]
                     .iter()
                     .any(|tool| !agent.allows(tool))
             })

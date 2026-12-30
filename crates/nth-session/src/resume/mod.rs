@@ -4,7 +4,7 @@
 
 mod search;
 
-use std::time::SystemTime;
+use std::{path::PathBuf, time::SystemTime};
 
 use futures::{FutureExt, future::BoxFuture};
 use nth_protocol::{Message, Move, Tool, ToolCall, ToolContext, ToolResult, ToolSpec, tool_names};
@@ -23,6 +23,8 @@ const TITLE_CHARS: usize = 120;
 pub struct ResumeSession {
     /// `None` when there is nowhere sessions are saved.
     store: Option<Store>,
+    /// What `~` in a query stands for.
+    home: Option<PathBuf>,
     /// The session's own, which leaving it would stop.
     subagents: Subagents,
 }
@@ -55,20 +57,26 @@ pub(crate) fn moved(call: &ToolCall, result: &Message) -> bool {
 }
 
 impl ResumeSession {
-    pub fn new(store: Option<Store>, subagents: Subagents) -> Self {
-        Self { store, subagents }
+    pub fn new(store: Option<Store>, home: Option<PathBuf>, subagents: Subagents) -> Self {
+        Self {
+            store,
+            home,
+            subagents,
+        }
     }
 
     async fn find(&self, store: &Store, query: &str, ctx: &ToolContext) -> ToolResult {
         let current = Uuid::try_parse(&ctx.session).ok();
         let found = store
-            .search(query, current, SHOWN)
+            .search(query, self.home.as_deref(), current, SHOWN)
             .await
             .map_err(|e| format!("could not search the sessions: {e}"))?;
         if found.hits.is_empty() {
             return Ok(match query.trim() {
                 "" => "No other saved sessions.".into(),
-                query => format!("No other saved session has every word of {query:?}."),
+                query => format!(
+                    "No other saved session has every word of {query:?}. Try fewer or different words."
+                ),
             });
         }
         let now = SystemTime::now();
@@ -109,7 +117,7 @@ impl ResumeSession {
             None => "",
         };
         let answer = format!(
-            "The chat moves into session {id} ({title:?}){asked} once this turn ends. It stays here if the user stops the turn or sends something first."
+            "The chat moves into session {id} ({title:?}){asked} once this turn ends, unless something comes up first; then it stays here."
         );
         ctx.mover.request(Move {
             session: id.to_string(),
@@ -222,9 +230,9 @@ impl Tool for ResumeSession {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Words to find saved sessions by; empty lists the most recent. Not with session." },
+                    "query": { "type": "string", "description": "One to three distinctive words, all of which must occur; empty lists the most recent. Not with session." },
                     "session": { "type": "string", "description": "The id of the session to move into, or at least its first 8 hex digits. Not with query." },
-                    "prompt": { "type": "string", "description": "With session: the user's question to put to that session once it is open, in the user's words" }
+                    "prompt": { "type": "string", "description": "With session: the user's question to put to that session once it is open, in the user's words, without the part that only says which session, and with anything that refers to this chat spelled out" }
                 }
             }),
         }

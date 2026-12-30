@@ -48,7 +48,7 @@ async fn saved() -> Saved {
 
 impl Saved {
     fn tool(&self) -> ResumeSession {
-        ResumeSession::new(Some(self.store.clone()), Subagents::default())
+        ResumeSession::new(Some(self.store.clone()), None, Subagents::default())
     }
 
     /// What a chat hands a call.
@@ -81,9 +81,59 @@ async fn a_query_lists_what_it_found_and_moves_nothing() {
     let none = saved.tool().call(json!({"query": "here"}), &ctx).await;
     assert_eq!(
         none,
-        Ok("No other saved session has every word of \"here\".".into())
+        Ok(
+            "No other saved session has every word of \"here\". Try fewer or different words."
+                .into()
+        )
     );
     assert_eq!(ctx.mover.take(), None);
+}
+
+#[tokio::test]
+async fn a_match_in_the_conversation_shows_where() {
+    let mut saved = saved().await;
+    let said = Message::User("use a jump table".into());
+    saved.there.messages.push(said);
+    saved.store.save(&saved.there).await.expect("saves");
+
+    let found = saved
+        .tool()
+        .call(json!({"query": "jump lexer"}), &saved.ctx())
+        .await
+        .expect("finds");
+
+    assert!(found.ends_with("\n    use a jump table"), "{found}");
+}
+
+#[tokio::test]
+async fn a_long_title_is_clipped_in_the_list_and_in_the_move() {
+    let mut saved = saved().await;
+    saved.there.messages = vec![Message::User("é".repeat(TITLE_CHARS + 1))];
+    saved.store.save(&saved.there).await.expect("saves");
+    let shown = format!("{}…", "é".repeat(TITLE_CHARS));
+    let ctx = saved.ctx();
+
+    let found = saved.tool().call(json!({"query": "é"}), &ctx).await;
+    let found = found.expect("finds");
+    assert!(found.contains(&format!(" · {shown} · ")), "{found}");
+
+    let id = saved.there.id.to_string();
+    let answer = saved.tool().call(json!({"session": id}), &ctx).await;
+    let answer = answer.expect("moves");
+    assert!(answer.contains(&format!("({shown:?})")), "{answer}");
+    assert_eq!(ctx.mover.take().expect("asked").title, shown);
+}
+
+#[tokio::test]
+async fn a_tilde_is_the_home_the_tool_was_given() {
+    let saved = saved().await;
+    let tool = ResumeSession::new(
+        Some(saved.store.clone()),
+        Some("/repo".into()),
+        Subagents::default(),
+    );
+    let found = tool.call(json!({"query": "~"}), &saved.ctx()).await;
+    assert!(found.expect("finds").contains("fix the lexer"));
 }
 
 #[tokio::test]
@@ -212,7 +262,7 @@ async fn only_the_main_session_of_a_chat_moves() {
     let said = error(&saved.tool(), args.clone(), &child).await;
     assert!(said.contains("main session"), "{said}");
 
-    let nowhere = ResumeSession::new(None, Subagents::default());
+    let nowhere = ResumeSession::new(None, None, Subagents::default());
     let said = error(&nowhere, args, &saved.ctx()).await;
     assert_eq!(said, "sessions are not being saved");
 }
@@ -250,7 +300,7 @@ async fn background_work_keeps_the_chat_here() {
             stall: None,
         },
     );
-    let tool = ResumeSession::new(Some(saved.store.clone()), subagents);
+    let tool = ResumeSession::new(Some(saved.store.clone()), None, subagents);
 
     let args = json!({"session": saved.there.id.to_string()});
     let said = error(&tool, args, &ctx).await;

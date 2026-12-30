@@ -252,6 +252,7 @@ impl Runtime {
             self.env
                 .nth_data()
                 .map(|dir| Store::at(dir.join("sessions"))),
+            self.env.home.clone(),
         );
         Ok(PreparedRuntime {
             session,

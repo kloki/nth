@@ -1,6 +1,6 @@
 //! What a session's model and the chat run commands with.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use nth_config::Config;
 use nth_protocol::{Provider, Tool};
@@ -8,9 +8,10 @@ use nth_session::{Inbox, Store, Subagents};
 use nth_tools::PostWrite;
 
 /// Every tool the model gets: nth-tools' list, the task tool that hands
-/// each subagent its share of the same list, task_stop, the work plan's tools,
-/// and resume_session, which reads the sessions in `store`. The task and work tools post to `inbox`, which must be
-/// the one the front-end empties.
+/// each subagent its share of the same list, task_stop, the work plan's
+/// tools, and resume_session, which reads the sessions in `store` and takes
+/// `~` in a query for `home`. The task and work tools post to `inbox`,
+/// which must be the one the front-end empties.
 pub(crate) fn tools(
     config: &Config,
     post_write: PostWrite,
@@ -18,9 +19,10 @@ pub(crate) fn tools(
     subagents: Subagents,
     inbox: Inbox,
     store: Option<Store>,
+    home: Option<PathBuf>,
 ) -> Vec<Arc<dyn Tool>> {
     let mut tools = nth_tools::all(&config.tools, post_write);
-    let resume = nth_session::ResumeSession::new(store, subagents.clone());
+    let resume = nth_session::ResumeSession::new(store, home, subagents.clone());
     let stop = nth_session::TaskStop::new(subagents.clone());
     let work = nth_session::Work::new(
         provider.clone(),

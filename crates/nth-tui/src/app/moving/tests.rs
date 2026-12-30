@@ -2,14 +2,18 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use nth_config::Selection;
-use nth_protocol::{Message, MonitorEvent, StreamEvent, ToolCall};
-use nth_session::{ResumeSession, Session, Store};
+use nth_protocol::{Message, MonitorEnd, MonitorEvent, StreamEvent, ToolCall};
+use nth_session::{
+    ResumeSession, Session, Store,
+    subagent::{Done, Job},
+};
 
 use super::*;
 use crate::{
     app::{
         AppConfig,
         keys::Action,
+        notify::tests as notify,
         tests::{Reply, Scripted},
     },
     chat::Entry,
@@ -48,6 +52,7 @@ async fn chat(prompt: Option<&str>, then: Vec<Reply>) -> Chat {
     let mut config = AppConfig::test(session, provider.clone());
     config.runtime.model_tools = vec![Arc::new(ResumeSession::new(
         Some(store.clone()),
+        None,
         config.subagents.clone(),
     ))];
     config.store = Some(store);
@@ -345,23 +350,296 @@ async fn in_act_mode_the_session_opens_as_it_was_saved() {
     assert_eq!(chat.app.selection.mode, Mode::Plan);
 }
 
+impl Chat {
+    /// A primary agent both sessions find, with `limits` in its frontmatter,
+    /// that `there` was saved running as.
+    async fn with_agent(&mut self, limits: &str) {
+        let agents = self.dir.path().join(".nth/agents");
+        std::fs::create_dir_all(&agents).expect("dir");
+        std::fs::write(
+            agents.join("critic.md"),
+            format!("---\ndescription: Reads\nmode: primary\n{limits}---\nYou criticise.\n"),
+        )
+        .expect("writes");
+        let context = Arc::new(nth_context::Context::discover(
+            self.dir.path(),
+            &nth_context::Paths::default(),
+        ));
+        self.app.context = context.clone();
+        let here = self.app.session.as_mut().expect("idle");
+        here.set_context(context);
+        self.there.agent = Some("critic".into());
+        let store = self.app.store.clone().expect("a store");
+        store.save(&self.there).await.expect("saves");
+    }
+
+    /// The system prompt and the last user message of the last request.
+    fn asked_last(&self) -> (String, String) {
+        let sent = self.provider.sent();
+        match &sent.last().expect("a request")[..] {
+            [Message::System(system), .., Message::User(user)] => (system.clone(), user.clone()),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+const PLANNING: &str = "Plan mode is active";
+
 #[tokio::test]
-async fn an_agent_kept_from_writing_moves_into_plan_mode() {
+async fn planning_leaves_the_agent_the_session_was_saved_with() {
+    for mode in [Mode::Act, Mode::Plan] {
+        let mut chat = chat(Some("why?"), Vec::new()).await;
+        chat.with_agent("").await;
+        chat.app.set_mode(mode);
+        chat.send("go");
+        chat.end().await;
+        chat.arrive().await;
+        chat.end().await;
+
+        let (system, user) = chat.asked_last();
+        assert!(user.contains("why?"), "{user}");
+        let planning = mode == Mode::Plan;
+        assert_eq!(user.contains(PLANNING), planning, "{mode:?}: {user}");
+        assert_eq!(system.contains("You criticise."), !planning, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_kept_from_a_writer_or_bash_moves_into_plan_mode() {
+    for tool in ["", "write", "edit", "apply_patch", "bash"] {
+        let mut chat = chat(Some("why?"), Vec::new()).await;
+        // Listed, since denying one writer in a file denies them all.
+        let allowed: Vec<_> = ["write", "edit", "apply_patch", "bash", "resume_session"]
+            .into_iter()
+            .filter(|name| *name != tool)
+            .collect();
+        let limits = format!("tools: {}\n", allowed.join(", "));
+        chat.with_agent(&limits).await;
+        chat.app.set_mode(Mode::Act);
+        chat.app.set_agent("critic".into());
+        chat.send("go");
+        chat.end().await;
+        assert!(chat.asked_last().0.contains("You criticise."), "it asked");
+        chat.arrive().await;
+        chat.end().await;
+
+        assert_eq!(chat.app.session_id, chat.there.id);
+        let limited = !tool.is_empty();
+        assert_eq!(chat.asked_last().1.contains(PLANNING), limited, "{tool}");
+        assert_eq!(chat.app.selection.agent.is_none(), limited, "{tool}");
+    }
+}
+
+#[tokio::test]
+async fn a_monitors_end_not_heard_yet_keeps_it_here() {
+    let mut chat = chat(Some("why?"), Vec::new()).await;
+    chat.send("go");
+    chat.asked().await;
+    let monitor = chat.app.monitors.register("ci", "watch", None).await;
+    let started = chat.app.monitor_rx.try_recv().expect("started");
+    chat.app.on_monitor(started);
+    let ended = MonitorEvent::Ended {
+        id: monitor.expect("registers").id,
+        end: MonitorEnd::Exited(Some(1)),
+        events: 0,
+    };
+    chat.app.monitors.event(ended).await;
+    assert_eq!(chat.app.monitors.running(), 0);
+
+    chat.end().await;
+
+    assert_eq!(chat.hint(), "not moved: background work is running");
+    chat.stays();
+    let ended = chat.app.monitor_rx.try_recv().expect("ended");
+    chat.app.on_monitor(ended);
+    assert!(chat.app.inbox.wakes(), "the model still hears it");
+}
+
+#[tokio::test]
+async fn news_that_comes_with_the_end_of_the_turn_keeps_it_here() {
+    let mut chat = chat(Some("why?"), Vec::new()).await;
+    chat.send("go");
+    chat.asked().await;
+    let log = std::path::Path::new("/logs/1.log");
+    chat.app.inbox.monitor_line(1, "ci", log, "red".into());
+    chat.end().await;
+
+    assert_eq!(chat.hint(), "not moved: background news came in");
+    chat.stays();
+    chat.end().await;
+    assert!(chat.asked_last().1.contains("red"), "told here");
+}
+
+#[tokio::test]
+async fn news_that_comes_while_reading_keeps_it_here() {
+    let mut chat = chat(Some("why?"), Vec::new()).await;
+    chat.send("go");
+    chat.end().await;
+    let log = std::path::Path::new("/logs/1.log");
+    chat.app.inbox.monitor_line(1, "ci", log, "red".into());
+    chat.arrive().await;
+
+    assert_eq!(chat.hint(), "not moved: background news came in");
+    chat.stays();
+    assert!(chat.app.inbox.wakes(), "the model still hears it");
+}
+
+#[tokio::test]
+async fn a_pending_wakeup_does_not_keep_it_here() {
     let mut chat = chat(None, Vec::new()).await;
-    let agents = chat.dir.path().join(".nth/agents");
-    std::fs::create_dir_all(&agents).expect("dir");
-    std::fs::write(
-        agents.join("review.md"),
-        "---\ndescription: Reviews\nmode: primary\ntools:\n  write: false\n---\nYou review.\n",
-    )
-    .expect("writes");
-    chat.app.context = Arc::new(nth_context::Context::discover(
-        chat.dir.path(),
+    chat.send("go");
+    chat.asked().await;
+    let hour = std::time::Duration::from_secs(3600);
+    chat.app.wakeup.schedule(hour).expect("schedules");
+    chat.end().await;
+    chat.arrive().await;
+    assert_eq!(chat.app.session_id, chat.there.id);
+}
+
+#[tokio::test]
+async fn a_move_never_runs_beside_a_turn() {
+    let mut chat = chat(Some("why?"), Vec::new()).await;
+    chat.send("go");
+    chat.end().await;
+    let arrival = chat.app.moving.join().await;
+    chat.send("wait");
+    chat.app.hint = None;
+
+    chat.app.moved(arrival);
+
+    assert_eq!(chat.hint(), "not moved: another turn came first");
+    chat.stays();
+    assert_eq!(users(&chat.app), ["go", "wait"]);
+
+    chat.app.hint = None;
+    chat.app.start_move(Move {
+        session: chat.there.id.to_string(),
+        title: "t".into(),
+        prompt: None,
+    });
+    assert_eq!(chat.hint(), "not moved: another turn came first");
+    chat.stays();
+}
+
+#[tokio::test]
+async fn a_session_you_picked_before_goes_first() {
+    let mut chat = chat(Some("why?"), Vec::new()).await;
+    chat.send("go");
+    chat.app
+        .session_loading
+        .start(|_| tokio::spawn(std::future::pending()));
+    chat.end().await;
+    assert_eq!(chat.hint(), "not moved: you picked a session");
+    chat.stays();
+    assert!(chat.app.session_loading.is_running());
+}
+
+#[tokio::test]
+async fn a_turn_held_for_a_save_drops_the_move() {
+    let mut chat = chat(Some("why?"), Vec::new()).await;
+    chat.send("go");
+    chat.end().await;
+    chat.app
+        .session_saving
+        .start(|_| tokio::spawn(std::future::pending()));
+
+    chat.send("wait");
+
+    assert!(!chat.app.is_busy(), "held");
+    assert_eq!(chat.hint(), "not moved: another turn came first");
+    chat.stays();
+}
+
+#[tokio::test]
+async fn your_open_editor_keeps_it_here() {
+    for while_reading in [false, true] {
+        let mut chat = chat(Some("why?"), Vec::new()).await;
+        chat.send("go");
+        if while_reading {
+            chat.end().await;
+        }
+        chat.app.pretend_editing();
+        match while_reading {
+            true => chat.arrive().await,
+            false => chat.end().await,
+        }
+        assert_eq!(chat.hint(), "not moved: your editor is open");
+        chat.stays();
+    }
+}
+
+#[tokio::test]
+async fn a_running_subagent_keeps_it_here() {
+    let mut chat = chat(Some("why?"), Vec::new()).await;
+    chat.send("go");
+    chat.asked().await;
+    let agents = nth_context::Context::discover(
+        std::path::Path::new("/nowhere"),
         &nth_context::Paths::default(),
-    ));
-    assert!(!chat.app.limited());
-    chat.app.set_agent("review".into());
-    assert!(chat.app.limited());
+    )
+    .agents;
+    let id = chat.app.subagents.spawn(
+        chat.app.subagents.reserve(),
+        agents.get("explore").expect("built in"),
+        "find tabs",
+        Session::new("glm", "/repo".into()).as_subagent(None),
+        Arc::new(Scripted::hang()),
+        Vec::new(),
+    );
+    chat.app.subagents.prompt(
+        id,
+        Job {
+            text: "go".into(),
+            cancel: nth_session::CancellationToken::new(),
+            done: Done::Nothing,
+            timeout: None,
+            stall: None,
+        },
+    );
+    while chat.app.subagents.running() == 0 {
+        tokio::task::yield_now().await;
+    }
+    chat.end().await;
+    assert_eq!(chat.hint(), "not moved: background work is running");
+    chat.stays();
+}
+
+#[tokio::test]
+async fn a_notification_waits_for_where_the_chat_ends_up() {
+    // Nothing for the turn that asked; one once the chat is there.
+    let mut moving = chat(None, Vec::new()).await;
+    let mut said = notify::record(&mut moving.app);
+    moving.send("go");
+    moving.end().await;
+    notify::none(&mut said).await;
+    moving.arrive().await;
+    let done = notify::next(&mut said).await;
+    assert!(format!("{done:?}").contains("fix the lexer"), "{done:?}");
+    notify::none(&mut said).await;
+
+    // With a question, once that is answered.
+    let mut moving = chat(Some("why?"), vec![Reply::text("faster")]).await;
+    let mut said = notify::record(&mut moving.app);
+    moving.send("go");
+    moving.end().await;
+    moving.arrive().await;
+    notify::none(&mut said).await;
+    moving.end().await;
+    let done = notify::next(&mut said).await;
+    assert!(format!("{done:?}").contains("faster"), "{done:?}");
+
+    // One that fails to load says so.
+    let mut moving = chat(Some("why?"), Vec::new()).await;
+    moving.app.reload = Some(Arc::new(|_| {
+        async { Err(anyhow::anyhow!("bad repository config")) }.boxed()
+    }));
+    let mut said = notify::record(&mut moving.app);
+    moving.send("go");
+    moving.end().await;
+    moving.arrive().await;
+    let failed = notify::next(&mut said).await;
+    let failed = format!("{failed:?}");
+    assert!(failed.contains("bad repository config"), "{failed}");
 }
 
 #[tokio::test]
