@@ -18,7 +18,7 @@ use nth_config::Config;
 use nth_context::Paths;
 use nth_llm::Providers;
 use nth_protocol::{Llm, Mode, ModelSettings, Provider};
-use nth_session::{Inbox, Session, Subagents, TurnEnv};
+use nth_session::{Inbox, Session, Store, Subagents, TurnEnv};
 use nth_tui::PreparedRuntime;
 pub(crate) use tools::{post_write, tools};
 
@@ -248,6 +248,10 @@ impl Runtime {
             provider.clone(),
             subagents,
             inbox.clone(),
+            // Where `Store::open` has it, unless a test moved the paths.
+            self.env
+                .nth_data()
+                .map(|dir| Store::at(dir.join("sessions"))),
         );
         Ok(PreparedRuntime {
             session,
@@ -472,6 +476,44 @@ pub(crate) mod tests {
             model: model.into(),
             effort,
         }
+    }
+
+    #[tokio::test]
+    async fn resume_session_searches_the_runtimes_own_data_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut saved = Session::new("zen/a", dir.path().into());
+        let asked = nth_protocol::Message::User("fix the lexer".into());
+        saved.messages.push(asked);
+        let sessions = paths(dir.path())
+            .nth_data()
+            .expect("a data directory")
+            .join("sessions");
+        Store::at(sessions).save(&saved).await.expect("saves");
+        let start = Start::Fresh {
+            cwd: dir.path().into(),
+            mode: Mode::Plan,
+        };
+        let prepared = runtime(dir.path(), None)
+            .prepare(
+                config("model = \"zen/a\""),
+                zen(&[]),
+                start,
+                subagents(),
+                Inbox::default(),
+            )
+            .await
+            .expect("prepares");
+        let tool = prepared
+            .model_tools
+            .iter()
+            .find(|tool| tool.spec().name == "resume_session")
+            .expect("offered");
+
+        let ctx = nth_protocol::ToolContext::new(dir.path().into());
+        let args = serde_json::json!({"query": "lexer"});
+        let found = tool.call(args, &ctx).await.expect("searches");
+
+        assert!(found.starts_with(&saved.id.to_string()), "{found}");
     }
 
     #[tokio::test]

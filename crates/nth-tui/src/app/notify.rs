@@ -61,12 +61,14 @@ impl App {
     }
 
     /// A monitor's end the app has not heard yet counts too: it reaches the
-    /// inbox, and wakes the model, only once heard.
+    /// inbox, and wakes the model, only once heard. So does a move to
+    /// another session, where the chat goes on.
     fn background_waiting(&self) -> bool {
         self.subagents.running() > 0
             || self.monitors.running() > 0
             || self.awaits_monitor_ends()
             || self.wakeup_deadline().is_some()
+            || self.moving.is_running()
             || self.inbox.wakes()
     }
 

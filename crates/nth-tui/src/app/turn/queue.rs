@@ -19,6 +19,8 @@ use crate::app::mode::Steerable;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Queued {
     Prompt(String),
+    /// The model's prompt for the session it moved the chat to.
+    Carried(String),
     /// A command to run, typed after `!`.
     Shell(String),
     /// `/approve`: the plan's approval.
@@ -37,7 +39,7 @@ impl Queued {
     /// `!`, and a word for what goes to the model as a reminder or a diff.
     pub fn label(&self) -> String {
         match self {
-            Queued::Prompt(text) => text.clone(),
+            Queued::Prompt(text) | Queued::Carried(text) => text.clone(),
             Queued::Shell(command) => format!("!{command}"),
             Queued::Approve(instructions) if instructions.is_empty() => "/approve".into(),
             Queued::Approve(instructions) => format!("/approve {instructions}"),
@@ -275,6 +277,7 @@ impl TurnQueue {
                     }
                     "plan approval discarded"
                 }
+                Queued::Carried(_) => "the model's prompt discarded",
                 Queued::Compact => "compaction discarded",
                 Queued::PlanEdits { .. } => "plan edits discarded",
             };
@@ -446,6 +449,7 @@ mod tests {
                 original: "a".into(),
                 edited: "b".into(),
             },
+            Queued::Carried("why?".into()),
             Queued::Shell("make".into()),
             Queued::Approve(String::new()),
         ] {
@@ -464,6 +468,7 @@ mod tests {
                     "plan approval discarded",
                     "compaction discarded",
                     "plan edits discarded",
+                    "the model's prompt discarded",
                 ],
             }
         );

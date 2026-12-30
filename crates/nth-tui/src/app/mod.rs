@@ -25,6 +25,7 @@ mod llm_picker;
 mod mode;
 mod monitor;
 mod mouse;
+mod moving;
 mod notify;
 mod plan;
 mod profiles;
@@ -64,8 +65,8 @@ use nth_context::{Context as ProjectContext, Paths};
 use nth_lsp::{ProcessUsage, ServerStatus};
 use nth_notify::Notifier;
 use nth_protocol::{
-    Ask, BoxError, ContextSnapshot, Event, Listing, Llm, Mode, MonitorEvent, Monitors, Provider,
-    Show, Tool, Usage, tool_names,
+    Ask, BoxError, ContextSnapshot, Event, Listing, Llm, Mode, MonitorEvent, Monitors, Mover,
+    Provider, Show, Tool, Usage, tool_names,
 };
 use nth_session::{
     Inbox, Ledger, Session, Store, Subagents, Summary, TurnEnv, store,
@@ -255,6 +256,10 @@ pub struct App {
     session_listing: Job<Result<Vec<Summary>, store::Error>>,
     /// The session chosen in the session picker, being read.
     session_loading: Job<anyhow::Result<session_picker::Loaded>>,
+    /// The session the model asked to move to, being read.
+    moving: Job<moving::Arrival>,
+    /// Where the running turn's tools ask for that; a new one every turn.
+    mover: Mover,
     /// A save between turns, after a change no turn would save, such as
     /// `/add-dir`; one asked for mid-save runs after it.
     session_saving: Job<Result<(), store::Error>>,
@@ -596,6 +601,8 @@ impl App {
             env: configured(&session.env),
             session_listing: Job::default(),
             session_loading: Job::default(),
+            moving: Job::default(),
+            mover: Mover::default(),
             session_saving: Job::default(),
             session: None,
             provider: runtime.provider.clone(),
@@ -776,6 +783,7 @@ impl App {
                 account = self.login.join() => Step::Job(Finished::Connected(account)),
                 sessions = self.session_listing.join() => Step::Job(Finished::SessionsListed(sessions)),
                 session = self.session_loading.join() => Step::Job(Finished::SessionLoaded(session)),
+                arrival = self.moving.join() => Step::Job(Finished::Moved(arrival)),
                 saved = self.history_saving.join() => Step::Job(Finished::HistorySaved(saved)),
                 saved = self.session_saving.join() => Step::Job(Finished::SessionSaved(saved)),
                 saved = self.llm_usage_saving.join() => Step::Job(Finished::LlmUsageSaved(saved)),

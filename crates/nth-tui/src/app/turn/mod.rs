@@ -11,7 +11,7 @@ use std::{
 };
 
 use nth_notify::Event;
-use nth_protocol::{Asker, Llm, ModelSettings, Screen};
+use nth_protocol::{Asker, Llm, ModelSettings, Mover, Screen};
 use nth_session::{FrontEnd, Prompt, Session, Store, Subagents, TurnEnv, plan, store};
 pub use queue::Queued;
 use queue::{AfterTurn, Sent, Stop, Unqueued};
@@ -50,6 +50,12 @@ impl Ended {
     /// Why saving the session after the turn failed, if it did.
     pub(super) fn save_error(&self) -> Option<&store::Error> {
         self.saved.as_ref().err()
+    }
+
+    /// As if saving it had failed.
+    #[cfg(test)]
+    pub(super) fn fail_save(&mut self) {
+        self.saved = Err(store::Error::NoDataDir);
     }
 }
 
@@ -180,6 +186,10 @@ impl App {
         let is_skill = matches!(&next, Queued::Prompt(text)
             if nth_context::skills::parse(text, &self.context.skills).is_some());
         let runs_as = self.runs_as();
+        // Your newer word wins over a move the model asked for before it.
+        if self.is_busy() && self.mover.take().is_some() {
+            self.stay("you sent something");
+        }
         match self.turns.send(next, self.is_busy(), &runs_as, is_skill) {
             Sent::Steer(text) => {
                 self.inbox.post_prompt(text);
@@ -197,6 +207,7 @@ impl App {
         }
         match next {
             Queued::Prompt(text) => self.start_turn(text),
+            Queued::Carried(text) => self.begin_turn(text, false),
             Queued::Shell(command) => self.start_shell(command),
             Queued::Approve(instructions) => {
                 self.begin_turn(self.plan.approval(&instructions), false)
@@ -294,8 +305,8 @@ impl App {
     }
 
     /// [`App::start_turn`], with `typed` false for text nth wrote for the
-    /// model (the plan's approval, plan edits), which never goes back into
-    /// the prompt.
+    /// model (the plan's approval, plan edits) or the model for another
+    /// session, which never goes back into the prompt nor runs a skill.
     fn begin_turn(&mut self, text: String, typed: bool) {
         if self.session.is_none() || (text.is_empty() && !self.inbox.wakes()) {
             return;
@@ -308,7 +319,9 @@ impl App {
         };
         // `/name args` runs a skill: the chat shows it as typed, and the
         // model gets the skill filled in.
-        let skill = nth_context::skills::parse(&text, &self.context.skills)
+        let skill = typed
+            .then(|| nth_context::skills::parse(&text, &self.context.skills))
+            .flatten()
             .map(|(skill, args)| (skill.clone(), args.to_string()));
         // A skill is filled in before the model is asked, and that can
         // fail; notices taken now would be lost with the turn. They stay
@@ -416,6 +429,7 @@ impl App {
     /// Holds `next` until the save between turns in flight ends, when
     /// `session_saved` starts it (see `TurnQueue::hold`).
     fn after_save(&mut self, next: Queued) {
+        self.drop_move("another turn came first");
         self.turns.hold(next);
     }
 
@@ -423,6 +437,8 @@ impl App {
     /// drawn meanwhile.
     fn take_session(&mut self) -> Option<Session> {
         let session = self.session.take()?;
+        self.drop_move("another turn came first");
+        self.mover = Mover::new();
         self.ledger = session.usage.clone();
         self.title_fallback = session.title();
         Some(session)
@@ -433,6 +449,7 @@ impl App {
         FrontEnd {
             asker: Asker::new(self.channels.asks.tx.clone()),
             screen: Screen::new(self.channels.screen.tx.clone()),
+            mover: self.mover.clone(),
             monitors: self.monitors.clone(),
             wakeup: self.wakeup.clone(),
             inbox: self.inbox.clone(),
@@ -497,6 +514,7 @@ impl App {
             self.wakeup.clear();
             self.inbox.discard_wakeup();
         }
+        self.drop_move("you stopped it");
         let prompts_waiting = self.inbox.prompts_waiting().is_some();
         let stop = self.turns.interrupt(self.is_busy(), prompts_waiting);
         self.turn.cancel();
@@ -535,6 +553,8 @@ impl App {
         self.drain_events();
         self.drop_asks();
         self.context_turn_ended();
+        // Taken however the turn ended: a move is only ever this turn's.
+        let to = self.mover.take();
         let elapsed = self
             .busy_since
             .take()
@@ -578,7 +598,8 @@ impl App {
                 transcript.finish_turn(result.map_err(|e| e.to_string()), &session.model, elapsed)
             }
         }
-        self.curios.saved = saved.is_ok();
+        let saved_well = saved.is_ok();
+        self.curios.saved = saved_well;
         if let Err(e) = saved {
             transcript.push_error(format!("session not saved: {e}"));
         }
@@ -628,7 +649,12 @@ impl App {
             false => self.work.read(),
         }
         let steered_waiting = self.inbox.prompts_waiting().is_some();
-        match self.turns.after(ending, steered_waiting) {
+        let next = self.turns.after(ending, steered_waiting);
+        let to = to.filter(|_| ending.went_well).map(|to| {
+            let queued = !matches!(next, AfterTurn::StartEmpty);
+            (to, self.keeps_here(queued, saved_well))
+        });
+        match next {
             // Always the arm a taken-back prompt meets: it was interrupted.
             AfterTurn::GiveBack => {
                 let mut unqueued = self.turns.give_back(self.inbox.take_prompts());
@@ -641,6 +667,11 @@ impl App {
             }
             AfterTurn::StartSteered | AfterTurn::StartEmpty => self.start_turn(String::new()),
             AfterTurn::Start(next) => self.start(next),
+        }
+        match to {
+            Some((_, Some(why))) => self.stay(why),
+            Some((to, None)) => self.start_move(to),
+            None => {}
         }
         // What waited through a failed turn: no new notice will come to
         // arm the timer for it.

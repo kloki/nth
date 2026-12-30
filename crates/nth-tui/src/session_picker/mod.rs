@@ -3,7 +3,10 @@
 
 mod view;
 
-use nth_session::{Summary, store::age};
+use nth_session::{
+    Summary,
+    store::{age, named_by_id},
+};
 use uuid::Uuid;
 pub use view::draw;
 
@@ -151,40 +154,6 @@ impl SessionPicker {
             _ => None,
         }
     }
-}
-
-/// The fewest hex digits a query needs to be read as the start of an id:
-/// the first group of a hyphenated one. Fewer would catch words and
-/// numbers typed to find a title.
-const ID_PREFIX: usize = 8;
-
-/// The sessions `query` names by id, as indices into `sessions` in their
-/// order: the one whose whole id it is, or else those whose id starts with
-/// it. Empty when it is neither a whole id nor `ID_PREFIX` hex digits or
-/// more (hyphens ignored).
-fn named_by_id(sessions: &[Summary], query: &str) -> Vec<usize> {
-    let query = query.trim();
-    if let Ok(id) = Uuid::try_parse(query) {
-        return positions(sessions, |s| s.id == id);
-    }
-    if !query.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-        return Vec::new();
-    }
-    let digits: String = query
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if digits.len() < ID_PREFIX {
-        return Vec::new();
-    }
-    positions(sessions, |s| s.id.simple().to_string().starts_with(&digits))
-}
-
-fn positions(sessions: &[Summary], wanted: impl Fn(&Summary) -> bool) -> Vec<usize> {
-    (0..sessions.len())
-        .filter(|&i| wanted(&sessions[i]))
-        .collect()
 }
 
 /// What the filter matches a session by: its title, then where it runs.

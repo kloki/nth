@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Asker, Attachments, Cancel, Compaction, Event, Message, ModelSettings, Monitors, Screen,
+    Asker, Attachments, Cancel, Compaction, Event, Message, ModelSettings, Monitors, Mover, Screen,
     Workdir, Writable,
 };
 
@@ -55,6 +55,8 @@ pub struct ToolContext {
     pub asker: Asker,
     /// Where a tool switches what the content panel shows.
     pub screen: Screen,
+    /// Where a tool asks the front-end to move into another session.
+    pub mover: Mover,
     /// The commands left running in the background.
     pub monitors: Monitors,
     /// The files the tools may write: all of them, or in plan mode only
@@ -107,6 +109,7 @@ impl ToolContext {
             context: Arc::default(),
             asker: Asker::default(),
             screen: Screen::default(),
+            mover: Mover::default(),
             monitors: Monitors::default(),
             writable: Writable::Any,
             agent: None,
