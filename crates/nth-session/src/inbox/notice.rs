@@ -269,15 +269,59 @@ pub enum NoticeSummary {
     Instructions { path: String, change: String },
 }
 
-/// The elements `split_notices` knows.
-const ELEMENTS: [&str; 6] = [
-    "monitor",
-    "task",
-    "work_item",
-    "instructions",
-    "curio",
-    "wakeup",
+/// The elements `split_notices` knows, and how each ends.
+const ELEMENTS: [(&str, &str); 6] = [
+    ("monitor", "\n</monitor>"),
+    ("task", "\n</task>"),
+    ("work_item", "\n</work_item>"),
+    ("instructions", "\n</instructions>"),
+    ("curio", "\n</curio>"),
+    ("wakeup", "\n</wakeup>"),
 ];
+
+/// The tag a notice opens with.
+pub(crate) struct Opening<'a> {
+    element: &'static str,
+    attrs: &'a str,
+    /// What follows the tag.
+    pub after: &'a str,
+    /// What ends the notice; `None` for an empty element, which is whole.
+    pub close: Option<&'static str>,
+}
+
+impl<'a> Opening<'a> {
+    /// The tag `text` starts with, when it is one of a notice's. It is on
+    /// one line, since [`attribute`] leaves no newline in a value.
+    fn at(text: &'a str) -> Option<Self> {
+        let named = text.strip_prefix('<')?;
+        let (element, close, after) = ELEMENTS.into_iter().find_map(|(element, close)| {
+            let after = named.strip_prefix(element)?.strip_prefix(' ')?;
+            Some((element, close, after))
+        })?;
+        let end = after.find(['>', '\n'])?;
+        let (tag, after) = (&after[..end], after[end..].strip_prefix('>')?);
+        let (attrs, close) = match tag.strip_suffix('/') {
+            Some(attrs) => (attrs, None),
+            None => (tag, Some(close)),
+        };
+        Some(Self {
+            element,
+            attrs,
+            after,
+            close,
+        })
+    }
+
+    /// As [`Self::at`], when it also has the attributes its notice needs:
+    /// for a caller that looks for the end itself.
+    pub fn of_notice(text: &'a str) -> Option<Self> {
+        Self::at(text).filter(|tag| tag.summary("").is_some())
+    }
+
+    fn summary(&self, inner: &str) -> Option<NoticeSummary> {
+        summary(self.element, self.attrs, inner)
+    }
+}
 
 /// Splits the notices off the front of a user message: what monitors,
 /// subagents and work items said, and the agent loop's note after a reply
@@ -294,31 +338,17 @@ pub fn split_notices(text: &str) -> (Vec<NoticeSummary>, &str) {
             rest = next.strip_prefix('\n').unwrap_or(next);
             continue;
         }
-        let Some((element, after)) = ELEMENTS
-            .into_iter()
-            .find_map(|element| Some((element, rest.strip_prefix(&format!("<{element} "))?)))
-        else {
+        let Some(tag) = Opening::at(rest) else {
             break;
         };
-        let Some(tag_end) = after.find('>') else {
-            break;
+        let (inner, next) = match tag.close {
+            None => ("", tag.after),
+            Some(close) => match tag.after.split_once(close) {
+                Some(split) => split,
+                None => break,
+            },
         };
-        let tag = &after[..tag_end];
-        let (attrs, closed) = match tag.strip_suffix('/') {
-            Some(attrs) => (attrs, true),
-            None => (tag, false),
-        };
-        let body = &after[tag_end + 1..];
-        let (inner, next) = if closed {
-            ("", body)
-        } else {
-            let close = format!("\n</{element}>");
-            let Some(at) = body.find(&close) else {
-                break;
-            };
-            (&body[..at], &body[at + close.len()..])
-        };
-        let Some(notice) = summary(element, attrs, inner) else {
+        let Some(notice) = tag.summary(inner) else {
             break;
         };
         notices.push(notice);

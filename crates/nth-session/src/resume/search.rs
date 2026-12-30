@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     SHELL_PROMPT, Session, Store, Summary,
-    inbox::split_notices,
+    inbox::Opening,
     store::{Error, scan, summary},
 };
 
@@ -144,51 +144,82 @@ const ADDED: [(&str, &str); 2] = [
     ("<system-reminder>", "</system-reminder>"),
     ("<skill_content ", "</skill_content>"),
 ];
-/// What nth puts between the parts of a message, and between two prompts
-/// it joined after a failed turn.
+/// What nth puts at least between the parts of a message, and between two
+/// prompts it joined after a failed turn.
 const BREAK: &str = "\n\n";
 
 /// What you typed of a user message. A prompt after a failed turn joins the
-/// one before, so notices, reminders and [`SHELL_PROMPT`] may be anywhere
-/// in it, with your text around them. A tag that never closes is yours.
+/// one before, so what nth added may be anywhere in it, with your text
+/// around it, but it always starts a part: the message, what follows a
+/// [`BREAK`], or what follows another addition, since only a newline parts
+/// a notice from what it leads. The same tag inside your text is yours, as
+/// is one that never closes.
 fn typed(text: &str) -> String {
     let mut typed = String::new();
-    let mut rest = text;
-    // Whether `rest` starts a part, where alone notices and the shell's
-    // prompt can be.
-    let mut starts = true;
-    while !rest.is_empty() {
-        if starts {
-            rest = split_notices(rest).1;
-            if let Some(after) = rest
-                .strip_prefix(SHELL_PROMPT)
-                .filter(|after| after.is_empty() || after.starts_with(BREAK))
-            {
-                rest = after;
-            }
+    let mut closes = Closes {
+        text,
+        missing: Vec::new(),
+    };
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        // More than a break when a part ends in a newline, as a skill does.
+        let part = rest.trim_start_matches('\n');
+        if part.len() < rest.len() {
+            typed.push_str(&rest[..rest.len() - part.len()]);
+            at = text.len() - part.len();
+        } else if let Some(end) = added(text, at, &mut closes) {
+            at = end;
+        } else {
+            let end = part.find(BREAK).unwrap_or(part.len());
+            typed.push_str(&part[..end]);
+            at += end;
         }
-        let next = ADDED
-            .iter()
-            .filter_map(|(open, close)| Some((rest.find(open)?, *open, Some(*close))))
-            .chain(rest.find(BREAK).map(|at| (at, BREAK, None)))
-            .min_by_key(|(at, ..)| *at);
-        let Some((at, mark, close)) = next else {
-            typed.push_str(rest);
-            break;
-        };
-        typed.push_str(&rest[..at]);
-        let inside = &rest[at + mark.len()..];
-        let closed = close.and_then(|close| Some(inside.find(close)? + close.len()));
-        rest = match closed {
-            Some(end) => &inside[end..],
-            None => {
-                typed.push_str(mark);
-                inside
-            }
-        };
-        starts = closed.is_some() || close.is_none();
     }
     typed
+}
+
+/// Where what nth added at `at` in `text` ends, when something is there.
+fn added(text: &str, at: usize, closes: &mut Closes) -> Option<usize> {
+    let part = &text[at..];
+    let end_of = |after: &str| text.len() - after.len();
+    if let Some(after) = part.strip_prefix(SHELL_PROMPT)
+        && (after.is_empty() || after.starts_with(BREAK))
+    {
+        return Some(end_of(after));
+    }
+    for (open, close) in ADDED {
+        if let Some(inside) = part.strip_prefix(open) {
+            return closes.end(close, end_of(inside));
+        }
+    }
+    let tag = Opening::of_notice(part)?;
+    match tag.close {
+        Some(close) => closes.end(close, end_of(tag.after)),
+        None => Some(end_of(tag.after)),
+    }
+}
+
+/// Finds closing tags in a message, asked from front to back. One that is
+/// found is passed at once; one that is missing is missing further on too,
+/// so it is remembered rather than searched for at every tag that opens.
+struct Closes<'a> {
+    text: &'a str,
+    missing: Vec<&'static str>,
+}
+
+impl Closes<'_> {
+    /// Where the first `close` at or after `from` ends.
+    fn end(&mut self, close: &'static str, from: usize) -> Option<usize> {
+        if self.missing.contains(&close) {
+            return None;
+        }
+        let found = self.text[from..].find(close);
+        if found.is_none() {
+            self.missing.push(close);
+        }
+        Some(from + found? + close.len())
+    }
 }
 
 /// `text` on one line around the first of `words` it has.
@@ -241,9 +272,10 @@ fn find(text: &str, word: &str) -> Option<usize> {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use nth_protocol::{AssistantMessage, ToolCall};
+    use nth_protocol::{AssistantMessage, Mode, ToolCall};
 
     use super::*;
+    use crate::agent_loop::output_limit;
 
     /// A session first asked `prompt`, answered `answer`, last used at `at`.
     fn session(prompt: &str, answer: &str, at: u64) -> Session {
@@ -382,7 +414,34 @@ mod tests {
                 format!("{SHELL_PROMPT}, he said"),
                 "The following tool was executed by the user, he said",
             ),
+            // One newline between notices and what they lead.
+            (format!("{wakeup}\n{reminder}"), ""),
+            (format!("{wakeup}\n{SHELL_PROMPT}"), ""),
+            (format!("{wakeup}\n{}", output_limit::note(true)), ""),
+            (format!("{wakeup}\n/fix it\n\n{skill}"), "/fix it"),
+            // More than a break after a part that ends in newlines.
+            (
+                format!("/fix it\n\n{skill}\n\n{wakeup}\n\ngo"),
+                "/fix it go",
+            ),
+            (format!("/fix it\n\n{skill}\n\n{SHELL_PROMPT}"), "/fix it"),
+            (format!("go\n\n\n{reminder}\n\n{reminder}"), "go"),
+            // Named inside your text, with a real one later.
+            (
+                format!("why is `<system-reminder>` sent?\n\nand when\n\n{reminder}\n\ngo"),
+                "why is `<system-reminder>` sent? and when go",
+            ),
+            (
+                format!("why <skill_content x>?\n\n/fix it\n\n{skill}"),
+                "why <skill_content x>? /fix it",
+            ),
+            (format!("a {wakeup}"), &format!("a {}", one_line(wakeup))),
             // Yours: never closed, or only named.
+            ("<task id=\"1\">\n\nfix".into(), "<task id=\"1\"> fix"),
+            (
+                "<task one>\n\nfix\n</task>".into(),
+                "<task one> fix </task>",
+            ),
             ("why <system-reminder> é".into(), "why <system-reminder> é"),
             ("<skill_content ".into(), "<skill_content"),
             (
@@ -391,6 +450,104 @@ mod tests {
             ),
         ] {
             assert_eq!(words(&text), left, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn every_kind_of_notice_is_taken_out_wherever_it_was_joined() {
+        for notice in [
+            "<monitor id=\"1\">\nzebra\n\nzebra\n</monitor>\n<monitor id=\"1\" ended=\"exit 0\"/>",
+            "<task id=\"1\">\n<task_result>\nzebra\n</task_result>\n</task>",
+            "<task id=\"1\" state=\"stalled\"/>",
+            "<work_item cycle=\"zebra\" item=\"x\" task=\"7\">\n- [ ] zebra\n</work_item>",
+            "<instructions path=\"/zebra\" change=\"edited\">\nzebra\n</instructions>",
+            "<curio delivery=\"d\" session=\"s\" curio=\"c\" send-time-revision=\"1\">\nzebra\n</curio>",
+            "<wakeup type=\"scheduled\">\nzebra\n</wakeup>",
+        ] {
+            for text in [
+                format!("{notice}\none\n\ntwo"),
+                format!("one\n\n{notice}\n\ntwo"),
+                format!("one\n\n\n{notice}\n{notice}\n\n\ntwo"),
+                format!("one\n\ntwo\n\n{notice}"),
+            ] {
+                assert_eq!(one_line(&typed(&text)), "one two", "{text:?}");
+            }
+        }
+    }
+
+    /// What the session itself makes of prompts whose turns failed.
+    #[tokio::test]
+    async fn prompts_a_session_joined_leave_only_what_you_typed() {
+        use crate::{
+            CancellationToken, FrontEnd, Prompt,
+            agent_loop::tests::{Failure, Reply, Scripted},
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut session = Session::new("glm", dir.path().into());
+        let skill = "/fix it\n\n<skill_content name=\"fix\">\nbody\n</skill_content>\n";
+        let monitor = "<monitor id=\"1\">\nred\n</monitor>";
+        for (mode, text, notices) in [
+            (Mode::Plan, "why `<system-reminder>`?", Some(monitor)),
+            (Mode::Act, skill, None),
+            (Mode::Plan, "go", Some(monitor)),
+            (Mode::Act, "", Some(monitor)),
+            (Mode::Act, "now", None),
+        ] {
+            session.mode = mode;
+            let prompt = Prompt {
+                text: text.into(),
+                notices: notices.map(Into::into),
+            };
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let failed = session
+                .prompt(
+                    prompt,
+                    &Scripted::always(Reply::Refused(Failure::Down)),
+                    &[],
+                    &FrontEnd::default(),
+                    &tx,
+                    &CancellationToken::new(),
+                )
+                .await;
+            failed.expect_err("refused");
+        }
+
+        let [Message::System(_), Message::User(joined)] = &session.messages[..] else {
+            panic!("not joined: {:?}", session.messages);
+        };
+        assert!(joined.contains("Plan mode is active"), "{joined}");
+        assert_eq!(
+            one_line(&typed(joined)),
+            "why `<system-reminder>`? /fix it go now",
+            "{joined}"
+        );
+    }
+
+    /// Searching the rest of the message at every part or tag takes half a
+    /// minute or more here, even optimized; once through takes well under a
+    /// second in a debug build.
+    #[test]
+    fn a_long_message_is_gone_through_once() {
+        let far = |open: &str, close: &str| open.repeat(2_000_000 / open.len()) + close;
+        for text in [
+            far("a word.\n\n", ""),
+            far("<system-reminder>", ""),
+            far("<system-reminder>\n\n", ""),
+            far("<skill_content \n\n", ""),
+            far("<monitor id=\"1\">\n\n", ""),
+            far("<monitor \n\n", ""),
+            // Closed at the very end, but no notice.
+            far("<monitor x>\n\n", "</monitor>"),
+        ] {
+            let began = std::time::Instant::now();
+            assert!(typed(&text) == text, "all of it is yours");
+            let took = began.elapsed();
+            assert!(
+                took < Duration::from_secs(10),
+                "{took:?}: {:?}",
+                &text[..20]
+            );
         }
     }
 

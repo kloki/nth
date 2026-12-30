@@ -53,9 +53,9 @@ impl App {
     /// the two is seen by the second. A monitor's end the app has not heard
     /// yet counts too: it reaches the inbox only once heard.
     ///
-    /// A pending wakeup is no part of it: with nothing running and nothing
-    /// waiting it has nothing to wake the model for, so it never keeps the
-    /// chat from moving.
+    /// A pending wakeup is no part of it, though it may be set to check on
+    /// something outside nth, such as a CI run: a move drops it on purpose,
+    /// as `/resume` does, rather than be kept here by it.
     pub(super) fn background(&self) -> Option<&'static str> {
         if self.subagents.running() > 0 || self.monitors.running() > 0 || self.awaits_monitor_ends()
         {
