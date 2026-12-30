@@ -39,11 +39,7 @@ impl App {
     /// turn may have saved one.
     pub(super) fn open_session_picker(&mut self) {
         self.completion = None;
-        // From the directory, not the session, which is in the turn task
-        // while one runs.
-        let root =
-            nth_directories::main_project_root(&self.cwd).unwrap_or_else(|| self.cwd.clone());
-        let mut picker = SessionPicker::new(self.session_id, root);
+        let mut picker = SessionPicker::new(self.session_id, self.state_root.clone());
         match &self.store {
             Some(store) if !self.session_listing.is_running() => {
                 let store = store.clone();
@@ -142,6 +138,7 @@ impl App {
         self.context = session.context().clone();
         self.session_since = session.created_at;
         self.session_id = session.id;
+        self.state_root = session.state_root();
         self.title_fallback = session.title();
         self.pending_name = None;
         // The session's model and effort are its mode's or its agent's now;
@@ -589,9 +586,11 @@ mod tests {
         }
         let mut app = App::new(AppConfig {
             store: Some(store),
-            ..test_config()
+            ..AppConfig::test(
+                Session::new("glm", inside),
+                Arc::new(crate::app::tests::Scripted::idle()),
+            )
         });
-        app.cwd = inside;
         let mode = app.selection.mode;
 
         app.open_session_picker();
@@ -617,6 +616,48 @@ mod tests {
         app.sessions_listed(sessions);
         let again = crate::app::tests::rows_of(&mut app, 80).join("\n");
         assert!(again.contains("theirs"), "opens unscoped: {again}");
+    }
+
+    #[tokio::test]
+    async fn the_repo_scope_survives_a_deleted_worktree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path().join("sessions"));
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).expect("creates");
+        // Outside the main checkout, so the path no longer leads to it.
+        let mut gone = Session::new("kimi", dir.path().join("gone"));
+        gone.state_root = Some(repo.clone());
+        gone.messages.push(Message::User("in the worktree".into()));
+        let mut other = Session::new("kimi", repo.clone());
+        other.messages.push(Message::User("in the repo".into()));
+        for session in [&gone, &other] {
+            store.save(session).await.expect("saves");
+        }
+        let mut app = App::new(AppConfig {
+            store: Some(store.clone()),
+            ..test_config()
+        });
+        app.resume(store.load(gone.id).await.expect("loads"));
+
+        app.open_session_picker();
+        let sessions = app.session_listing.join().await.expect("lists");
+        app.sessions_listed(sessions);
+        app.apply(Action::NextTab);
+        let scoped = crate::app::tests::rows_of(&mut app, 80).join("\n");
+        for part in [
+            "resume · this repo",
+            "2/2",
+            "in the worktree",
+            "in the repo",
+        ] {
+            assert!(scoped.contains(part), "{part}: {scoped}");
+        }
+
+        app.apply(Action::Interrupt);
+        app.start_fresh_session();
+        let fresh = app.session.as_ref().expect("idle").state_root();
+        assert_ne!(fresh, repo);
+        assert_eq!(app.state_root, fresh, "/clear takes the new session's");
     }
 
     #[test]
