@@ -23,6 +23,7 @@ impl App {
         match action {
             Action::SelectNext => picker.next(),
             Action::SelectPrev => picker.prev(),
+            Action::NextTab => picker.toggle_repo(),
             Action::Insert(c) => picker.insert(c),
             Action::Backspace => picker.backspace(),
             Action::Submit => self.choose_session(),
@@ -38,7 +39,11 @@ impl App {
     /// turn may have saved one.
     pub(super) fn open_session_picker(&mut self) {
         self.completion = None;
-        let mut picker = SessionPicker::new(self.session_id);
+        // From the directory, not the session, which is in the turn task
+        // while one runs.
+        let root =
+            nth_directories::main_project_root(&self.cwd).unwrap_or_else(|| self.cwd.clone());
+        let mut picker = SessionPicker::new(self.session_id, root);
         match &self.store {
             Some(store) if !self.session_listing.is_running() => {
                 let store = store.clone();
@@ -567,6 +572,51 @@ mod tests {
         app.apply_config(config);
         assert!(app.settings.thinking, "a changed [chat] starts over");
         assert!(!app.settings.tool_output);
+    }
+
+    #[tokio::test]
+    async fn tab_lists_only_this_repositorys_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path().join("sessions"));
+        let repo = dir.path().join("repo");
+        let inside = repo.join("crates");
+        std::fs::create_dir_all(repo.join(".git")).expect("creates");
+        std::fs::create_dir_all(&inside).expect("creates");
+        for (title, cwd) in [("ours", &repo), ("theirs", &dir.path().join("other"))] {
+            let mut saved = Session::new("kimi", cwd.clone());
+            saved.messages.push(Message::User(title.into()));
+            store.save(&saved).await.expect("saves");
+        }
+        let mut app = App::new(AppConfig {
+            store: Some(store),
+            ..test_config()
+        });
+        app.cwd = inside;
+        let mode = app.selection.mode;
+
+        app.open_session_picker();
+        let sessions = app.session_listing.join().await.expect("lists");
+        app.sessions_listed(sessions);
+        // The narrowest terminal both hints are promised to fit.
+        let all = crate::app::tests::rows_of(&mut app, 80).join("\n");
+        for part in ["resume session", "· tab repo ·", "· esc", "2/2", "theirs"] {
+            assert!(all.contains(part), "{part}: {all}");
+        }
+
+        app.apply(Action::NextTab);
+        let scoped = crate::app::tests::rows_of(&mut app, 80).join("\n");
+        for part in ["resume · this repo", "· tab all ·", "· esc", "1/1", "ours"] {
+            assert!(scoped.contains(part), "{part}: {scoped}");
+        }
+        assert!(!scoped.contains("theirs"), "{scoped}");
+        assert_eq!(app.selection.mode, mode, "tab is the picker's");
+
+        app.apply(Action::Interrupt);
+        app.open_session_picker();
+        let sessions = app.session_listing.join().await.expect("lists");
+        app.sessions_listed(sessions);
+        let again = crate::app::tests::rows_of(&mut app, 80).join("\n");
+        assert!(again.contains("theirs"), "opens unscoped: {again}");
     }
 
     #[test]

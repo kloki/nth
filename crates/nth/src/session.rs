@@ -249,6 +249,7 @@ mod tests {
             renamed: false,
             cwd: cwd.into(),
             origin: None,
+            state_root: cwd.into(),
             model: "glm".into(),
             updated_at: SystemTime::UNIX_EPOCH + Duration::from_secs(at_secs),
         }
