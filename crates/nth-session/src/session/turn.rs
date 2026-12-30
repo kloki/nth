@@ -288,6 +288,7 @@ impl Session {
             context: self.context.clone(),
             asker: front_end.asker.clone(),
             screen: front_end.screen.clone(),
+            mover: front_end.mover.clone(),
             monitors: front_end.monitors.clone(),
             context_preview: front_end.context_preview.clone(),
             wakeup: front_end.wakeup.clone(),

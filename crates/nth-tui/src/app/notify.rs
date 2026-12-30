@@ -60,14 +60,10 @@ impl App {
         }
     }
 
-    /// A monitor's end the app has not heard yet counts too: it reaches the
-    /// inbox, and wakes the model, only once heard.
+    /// Whether the chat goes on without you: the background has more to
+    /// say, a wakeup is set, or the chat is moving to another session.
     fn background_waiting(&self) -> bool {
-        self.subagents.running() > 0
-            || self.monitors.running() > 0
-            || self.awaits_monitor_ends()
-            || self.wakeup_deadline().is_some()
-            || self.inbox.wakes()
+        self.background().is_some() || self.wakeup_deadline().is_some() || self.moving.is_running()
     }
 
     /// For every ask as it arrives, including those queued behind the one
@@ -122,7 +118,7 @@ fn last_reply(messages: &[Message]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{sync::Arc, time::Duration};
 
     use crossterm::event::Event as TermEvent;
@@ -152,14 +148,20 @@ mod tests {
         cwd: std::path::PathBuf,
         provider: Scripted,
     ) -> (App, mpsc::UnboundedReceiver<Notification>) {
-        let (tx, rx) = mpsc::unbounded_channel();
         let session = Session::new("glm", cwd);
         let mut app = app_on(session, Arc::new(provider));
+        let rx = record(&mut app);
+        (app, rx)
+    }
+
+    /// What `app` notifies you of from now on, while you look elsewhere.
+    pub(in crate::app) fn record(app: &mut App) -> mpsc::UnboundedReceiver<Notification> {
+        let (tx, rx) = mpsc::unbounded_channel();
         // A backend no config names: the one that records what it was sent.
         app.set_notifier(Notifier::new(Box::new(Recording(tx))));
         // Looking elsewhere, or nothing would be sent.
         app.on_terminal(TermEvent::FocusLost);
-        (app, rx)
+        rx
     }
 
     fn answering(text: &'static str) -> (App, mpsc::UnboundedReceiver<Notification>) {
@@ -179,7 +181,9 @@ mod tests {
         app.end_turn(ended);
     }
 
-    async fn next(rx: &mut mpsc::UnboundedReceiver<Notification>) -> Notification {
+    pub(in crate::app) async fn next(
+        rx: &mut mpsc::UnboundedReceiver<Notification>,
+    ) -> Notification {
         tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("in time")
@@ -187,7 +191,7 @@ mod tests {
     }
 
     /// Nothing sent, once the notifier's task had every chance to.
-    async fn none(rx: &mut mpsc::UnboundedReceiver<Notification>) {
+    pub(in crate::app) async fn none(rx: &mut mpsc::UnboundedReceiver<Notification>) {
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }

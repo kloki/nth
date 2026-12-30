@@ -9,6 +9,7 @@ mod image;
 mod message;
 mod mode;
 mod monitor;
+mod mover;
 mod provider;
 mod question;
 mod screen;
@@ -34,6 +35,7 @@ pub use monitor::{
     InputRefused, MonitorEnd, MonitorEvent, MonitorId, Monitors, Registered, RunningMonitor,
     StdinWrite, StoppedBy, Stream,
 };
+pub use mover::{Move, Mover};
 pub use nth_context::agents::tool_names;
 pub use provider::{
     BoxError, CUT_NOTE, CUT_NOTE_WITH_CALLS, ContextOverflow, Cost, Effort, Failed, Listing, Llm,

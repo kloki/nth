@@ -86,7 +86,7 @@ pub struct ToolCall {
 
 /// Arguments `ToolCall::summary` looks for, in order: the command itself
 /// comes before the model's description of it.
-const SUMMARY_KEYS: [&str; 9] = [
+const SUMMARY_KEYS: [&str; 10] = [
     "filePath",
     "command",
     "description",
@@ -96,6 +96,7 @@ const SUMMARY_KEYS: [&str; 9] = [
     "url",
     "panel",
     "item",
+    "session",
 ];
 
 impl ToolCall {
@@ -135,7 +136,8 @@ impl ToolCall {
         }
         let text = SUMMARY_KEYS
             .iter()
-            .find_map(|key| args[key].as_str())
+            .filter_map(|key| args[key].as_str())
+            .find(|text| !text.trim().is_empty())
             .unwrap_or_default();
         let mut lines = text.trim().lines();
         let first = lines.next().unwrap_or_default();
@@ -300,6 +302,10 @@ mod tests {
         assert_eq!(
             call(r#"{"query":"ratatui release"}"#).summary(cwd),
             "ratatui release"
+        );
+        assert_eq!(
+            call(r#"{"query":"","session":"3f2a1b4c","prompt":"why?"}"#).summary(cwd),
+            "3f2a1b4c"
         );
         assert_eq!(
             call(r#"{"url":"https://example.com","format":"text"}"#).summary(cwd),

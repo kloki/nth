@@ -69,6 +69,11 @@ impl Turn<'_> {
         let notices = Some(notices.collect::<Vec<_>>().join("\n")).filter(|n| !n.is_empty());
         let prompts = self.inbox.take_prompts();
         let prompted = prompts.is_some();
+        // You said something since the calls before this step were made,
+        // and a move they asked for would leave it behind.
+        if prompted {
+            self.ctx.mover.take();
+        }
         let continuation = continuation.filter(|_| !prompted).map(str::to_string);
         let shown = [notices.clone(), prompts.clone(), continuation.clone()];
         let shown = shown.into_iter().flatten().collect::<Vec<_>>().join("\n");

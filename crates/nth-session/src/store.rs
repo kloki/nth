@@ -90,6 +90,41 @@ pub fn age(now: SystemTime, then: SystemTime) -> String {
     }
 }
 
+/// The fewest hex digits a query needs to be read as the start of an id:
+/// the first group of a hyphenated one. Fewer would catch words and
+/// numbers typed to find a title.
+pub const ID_PREFIX: usize = 8;
+
+/// The hex digits of the id, or the start of one, that `query` is: a whole
+/// id, or `ID_PREFIX` hex digits or more (hyphens ignored).
+pub(crate) fn id_digits(query: &str) -> Option<String> {
+    let query = query.trim();
+    if let Ok(id) = Uuid::try_parse(query) {
+        return Some(id.simple().to_string());
+    }
+    if !query.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return None;
+    }
+    let digits: String = query
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    (digits.len() >= ID_PREFIX).then_some(digits)
+}
+
+/// The sessions `query` names by id, as indices into `sessions` in their
+/// order: the one whose whole id it is, or else those whose id starts with
+/// it. Empty when it is no id nor the start of one.
+pub fn named_by_id(sessions: &[Summary], query: &str) -> Vec<usize> {
+    let Some(digits) = id_digits(query) else {
+        return Vec::new();
+    };
+    (0..sessions.len())
+        .filter(|&i| sessions[i].id.simple().to_string().starts_with(&digits))
+        .collect()
+}
+
 /// What [`Store::delete_session`] removed besides the save, and what it
 /// could not.
 #[derive(Debug, Default)]
@@ -147,6 +182,10 @@ impl Store {
 
     pub fn at(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Writes `session`, replacing its earlier save. An unnamed session
@@ -520,7 +559,7 @@ async fn image_bytes(image: &Image, root: &Path) -> Option<Vec<u8>> {
 
 /// What `parse` reads out of every saved session in `dir`; one it cannot
 /// read is left out.
-fn scan<T>(dir: &Path, parse: impl Fn(&[u8]) -> Option<T>) -> Result<Vec<T>, Error> {
+pub(crate) fn scan<T>(dir: &Path, parse: impl Fn(&[u8]) -> Option<T>) -> Result<Vec<T>, Error> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         // Nothing saved yet.
@@ -556,7 +595,7 @@ fn spending(dir: &Path) -> Result<Vec<Spending>, Error> {
     Ok(sessions)
 }
 
-fn summary(json: &[u8]) -> Option<Summary> {
+pub(crate) fn summary(json: &[u8]) -> Option<Summary> {
     let head: Head = serde_json::from_slice(json).ok()?;
     let renamed = head.name.is_some();
     let title = match head.name.or(head.title) {

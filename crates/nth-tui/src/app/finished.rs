@@ -8,7 +8,7 @@ use nth_protocol::{BoxError, Listing};
 use nth_session::{Summary, ToolUse, store};
 use tokio::task::JoinError;
 
-use super::{App, input::Input, session_picker};
+use super::{App, input::Input, moving, session_picker};
 use crate::diagnostics::Lookup;
 
 /// A finished job: everything the loop waits on but the turn, the editor
@@ -20,6 +20,7 @@ pub(super) enum Finished {
     Connected(Result<Result<nth_auth::Account, nth_auth::Error>, JoinError>),
     SessionsListed(Result<Result<Vec<Summary>, store::Error>, JoinError>),
     SessionLoaded(Result<anyhow::Result<session_picker::Loaded>, JoinError>),
+    Moved(Result<moving::Arrival, JoinError>),
     HistorySaved(Result<std::io::Result<()>, JoinError>),
     SessionSaved(Result<Result<(), store::Error>, JoinError>),
     LlmUsageSaved(Result<std::io::Result<()>, JoinError>),
@@ -66,6 +67,7 @@ impl App {
             Finished::SessionLoaded(Err(e)) => {
                 self.job_failed("loading the session", e);
             }
+            Finished::Moved(arrival) => self.moved(arrival),
             Finished::HistorySaved(Ok(saved)) => self.history_saved(saved),
             Finished::HistorySaved(Err(e)) => {
                 self.job_failed("saving prompt history", e);

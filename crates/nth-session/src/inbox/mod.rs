@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub(crate) use notice::Opening;
 #[cfg(test)]
 pub(crate) use notice::quiet_text;
 use notice::{NOTICE_LINE_CHARS, NOTICE_LINES};

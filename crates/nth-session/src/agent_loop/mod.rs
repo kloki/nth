@@ -31,7 +31,7 @@ pub(crate) use stream::{Retries, Stop};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Compaction, Inbox, Spend, Subagents, curios::Receipts};
+use crate::{Compaction, Inbox, Spend, Subagents, curios::Receipts, resume};
 
 /// Guards against a model that never stops calling tools.
 pub const DEFAULT_MAX_STEPS: usize = 100;
@@ -164,7 +164,8 @@ pub struct Turn<'a> {
 impl Turn<'_> {
     /// Runs the turn: stream a reply, run its tool calls in parallel, feed
     /// the results back, and repeat until the model answers without tools,
-    /// or with only a wakeup it set while nothing waits to wake it.
+    /// or with only a wakeup it set, or a move to another session it asked
+    /// for, while nothing waits to wake it.
     ///
     /// Cancelling `cancel` ends the turn with [`Error::Interrupted`], leaving
     /// `messages` valid to continue from: partial text is kept, and every
@@ -374,9 +375,9 @@ impl Turn<'_> {
             for (call, message, took) in &answers {
                 self.spend.tool(&call.name, message, *took);
             }
-            let waiting = answers
-                .iter()
-                .all(|(call, message, _)| set_wakeup(call, message));
+            let waiting = answers.iter().all(|(call, message, _)| {
+                set_wakeup(call, message) || resume::moved(call, message)
+            });
             self.messages
                 .extend(answers.into_iter().map(|(_, message, _)| message));
             if cancel.is_cancelled() {
@@ -386,7 +387,9 @@ impl Turn<'_> {
             // another request would only have it wait again, step after
             // step, while the wakeup never fires. Anything that would wake
             // it keeps the turn going instead; todo ticks alone wait for
-            // the next wake, as they do between turns.
+            // the next wake, as they do between turns. One that only asked
+            // to move to another session is as done: the move waits for the
+            // turn to end.
             if waiting && !self.inbox.wakes() {
                 return Ok(());
             }

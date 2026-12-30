@@ -254,6 +254,42 @@ async fn scheduled_wakeup_runs_once_after_the_countdown() {
 }
 
 #[tokio::test]
+async fn the_model_moves_the_chat_and_the_question_is_answered_there() {
+    use nth_protocol::{StreamEvent, ToolCall};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Store::at(dir.path());
+    let mut there = Session::new("glm", nowhere());
+    there.messages.push(Message::User("fix the lexer".into()));
+    store.save(&there).await.expect("saves");
+    let args = serde_json::json!({"session": there.id.to_string(), "prompt": "why a table?"});
+    let provider = Arc::new(Scripted::replying([
+        super::Reply::Events(vec![StreamEvent::ToolCall(ToolCall {
+            id: "1".into(),
+            name: "resume_session".into(),
+            arguments: args.to_string(),
+        })]),
+        super::Reply::text("it was faster"),
+    ]));
+    let mut config = AppConfig::test(Session::new("glm", nowhere()), provider);
+    let tool = nth_session::ResumeSession::new(Some(store.clone()), None, config.subagents.clone());
+    config.runtime.model_tools.push(Arc::new(tool));
+    config.store = Some(store);
+    let mut app = App::new(config);
+    drive(&mut app, |mut driver| async move {
+        driver.type_text("ask the lexer session");
+        driver.press(KeyCode::Enter, KeyModifiers::NONE);
+        let rows = driver.shows("it was faster").await.join("\n");
+        assert!(rows.contains("fix the lexer") && rows.contains("why a table?"));
+        assert!(!rows.contains("ask the lexer session"), "{rows}");
+    })
+    .await
+    .0
+    .expect("runs");
+    assert_eq!(app.session.expect("idle").id, there.id);
+}
+
+#[tokio::test]
 async fn a_panicking_job_is_reported_not_an_exit() {
     let mut app = idle_app();
     app.indexing

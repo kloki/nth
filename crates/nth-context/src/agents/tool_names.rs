@@ -27,6 +27,10 @@ pub const WORK_TODO: &str = "work_todo";
 /// it ends the turn, since the model is waiting.
 pub const SCHEDULE_WAKEUP: &str = "schedule_wakeup";
 
+/// The tool the main session finds saved sessions with and moves the chat
+/// into one: a reply that only asks for a move ends the turn.
+pub const RESUME_SESSION: &str = "resume_session";
+
 /// Whether the tool `name` changes files.
 pub fn writes_files(name: &str) -> bool {
     WRITERS.contains(&name)

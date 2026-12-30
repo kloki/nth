@@ -408,6 +408,8 @@ mod tests {
             offline_provider().unwrap(),
             Subagents::new(tx),
             Inbox::default(),
+            None,
+            None,
         );
         let session = Session::new("model", "/repo".into());
         let preview = session.context_preview(&tools, &Inbox::default());

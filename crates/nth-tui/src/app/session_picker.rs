@@ -1,7 +1,7 @@
 //! Resuming a saved session: listing them in the session picker, reading
 //! the chosen one, and switching the app over to it.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use nth_context::Context;
 use nth_session::{Session, Summary, store};
@@ -12,6 +12,15 @@ use crate::{chat::Chat, session_picker::SessionPicker, status};
 pub(super) enum Loaded {
     Session(Box<Session>),
     Runtime(Box<super::PreparedRuntime>),
+}
+
+impl Loaded {
+    pub(super) fn session(&mut self) -> &mut Session {
+        match self {
+            Loaded::Session(session) => session,
+            Loaded::Runtime(runtime) => &mut runtime.session,
+        }
+    }
 }
 
 impl App {
@@ -74,26 +83,35 @@ impl App {
             return;
         }
         self.input = Input::Prompt;
+        self.drop_move("you picked a session");
         if id == self.session_id {
             return;
         }
-        if let Some(store) = self.store.clone() {
-            let paths = self.paths.clone();
-            let reload = self.reload.clone();
-            self.session_loading.start(|_| {
-                tokio::spawn(async move {
-                    let mut session = store.load(id).await?;
-                    if let Some(reload) = reload {
-                        return Ok(Loaded::Runtime(Box::new(reload(session).await?)));
-                    }
-                    // Read for the session's own directory, which may not be
-                    // the one nth started in.
-                    let context = Context::load(session.cwd.clone(), paths).await;
-                    session.set_context(Arc::new(context));
-                    Ok(Loaded::Session(Box::new(session)))
-                })
-            });
+        if let Some(load) = self.load_session(id) {
+            self.session_loading.start(|_| tokio::spawn(load));
         }
+    }
+
+    /// Reads the saved session `id` with what it runs with, for
+    /// `session_loaded` to switch to; `None` when nothing is saved.
+    pub(super) fn load_session(
+        &self,
+        id: uuid::Uuid,
+    ) -> Option<impl Future<Output = anyhow::Result<Loaded>> + Send + 'static> {
+        let store = self.store.clone()?;
+        let paths = self.paths.clone();
+        let reload = self.reload.clone();
+        Some(async move {
+            let mut session = store.load(id).await?;
+            if let Some(reload) = reload {
+                return Ok(Loaded::Runtime(Box::new(reload(session).await?)));
+            }
+            // Read for the session's own directory, which may not be the
+            // one nth started in.
+            let context = Context::load(session.cwd.clone(), paths).await;
+            session.set_context(Arc::new(context));
+            Ok(Loaded::Session(Box::new(session)))
+        })
     }
 
     pub(super) fn session_loaded(&mut self, session: anyhow::Result<Loaded>) {

@@ -100,6 +100,7 @@ impl App {
     /// as each process stops, as they always do.
     pub(super) fn left_session(&mut self) {
         self.reset_wakeup();
+        self.drop_move("you left the session");
         // A turn held for a save, and prompts still in the inbox, were sent
         // to the session left: they go back to the prompt before the inbox
         // is cleared.

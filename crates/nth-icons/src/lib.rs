@@ -17,7 +17,8 @@ pub struct Icons {
     pub pick: &'static str,
     /// A manually named session.
     pub star: &'static str,
-    /// Where something leads: a project root, a moved working directory.
+    /// Where something leads: a project root, a moved working directory,
+    /// another session.
     pub to: &'static str,
     /// The current one of a few, such as the mode.
     pub current: &'static str,
@@ -235,6 +236,7 @@ impl Icons {
             "panel" | "show_user" => tool.panel,
             "monitor" | "monitor_input" | "monitor_stop" => tool.monitor,
             "task" => tool.task,
+            "resume_session" => self.to,
             name if name.starts_with("work_") => tool.work,
             _ => tool.other,
         }
@@ -369,6 +371,7 @@ mod tests {
         assert_eq!(PLAIN.tool_icon("monitor_stop"), "&");
         assert_eq!(PLAIN.tool_icon("monitor_input"), "&");
         assert_eq!(PLAIN.tool_icon("work_todo"), "⊞");
+        assert_eq!(PLAIN.tool_icon("resume_session"), PLAIN.to);
         assert_eq!(PLAIN.tool_icon("mystery"), "•");
     }
 }

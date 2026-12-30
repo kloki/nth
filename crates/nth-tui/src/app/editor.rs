@@ -58,6 +58,16 @@ impl App {
         self.editing.is_some()
     }
 
+    /// As if ctrl+g had your editor open on the prompt.
+    #[cfg(test)]
+    pub(super) fn pretend_editing(&mut self) {
+        self.editing = Some(Editing {
+            target: Target::Prompt,
+            copy: PathBuf::new(),
+            original: String::new(),
+        });
+    }
+
     /// Copies the target, hands the terminal and `input` to the editor
     /// and waits for it in the background.
     pub(super) async fn open_editor<S: Screen>(
