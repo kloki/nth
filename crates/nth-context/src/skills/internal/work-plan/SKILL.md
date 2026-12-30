@@ -55,6 +55,7 @@ Seed the todo with the steps you expect; the subagent ticks them and adds its ow
 
 - `general` for implementation, fixes, tests and tasks needing several steps or judgement.
 - `explore` for read-only codebase investigation and surveys.
+- `historian` for the project's past: why something is the way it is and what was tried or decided before, from git history and saved sessions.
 - `review`, when available, for an independent bug hunt over completed changes. Give it the comparison base, scope and review angle; ask for actionable findings with severity and evidence.
 - `clerk` for a small, well-defined task such as a commit message, PR title or description, short summary or quick lookup. Supply the context it needs; use `general` when substantial investigation or judgement is needed. Use `task` for a small one-off instead of creating a work item solely for it.
 - A project agent (an opencode-style markdown agent with `mode: subagent`) when its specialization fits better.

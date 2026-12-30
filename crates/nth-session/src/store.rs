@@ -71,6 +71,9 @@ pub struct Summary {
     pub cwd: PathBuf,
     /// Where it started, when it moved into a worktree.
     pub origin: Option<PathBuf>,
+    /// The main checkout it belongs to, whichever worktree it runs in, or
+    /// its directory outside a repository.
+    pub state_root: PathBuf,
     pub model: String,
     pub updated_at: SystemTime,
 }
@@ -150,6 +153,8 @@ struct Head {
     cwd: PathBuf,
     #[serde(default)]
     origin: Option<PathBuf>,
+    #[serde(default)]
+    state_root: Option<PathBuf>,
     model: String,
     updated_at: SystemTime,
     title: Option<String>,
@@ -601,12 +606,18 @@ pub(crate) fn summary(json: &[u8]) -> Option<Summary> {
             .title()
             .unwrap_or_default(),
     };
+    let state_root = crate::session::state_root(
+        head.state_root.as_deref(),
+        head.origin.as_deref(),
+        &head.cwd,
+    );
     Some(Summary {
         id: head.id,
         title,
         renamed,
         cwd: head.cwd,
         origin: head.origin,
+        state_root,
         model: head.model,
         updated_at: head.updated_at,
     })
@@ -794,6 +805,52 @@ mod tests {
         assert_eq!(titles, ["add resume", "fix the build"]);
         assert_eq!(store.latest().await.expect("loads"), Some(new));
         assert_eq!(store.load(old.id).await.expect("loads"), old);
+    }
+
+    #[tokio::test]
+    async fn lists_the_main_checkout_of_every_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path().join("sessions"));
+        let main = dir.path().join("main");
+        // Beside the main checkout, so only its gitfile leads back there.
+        let linked = dir.path().join("linked");
+        let gitdir = main.join(".git/worktrees/linked");
+        std::fs::create_dir_all(&gitdir).expect("creates");
+        std::fs::create_dir_all(&linked).expect("creates");
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .expect("writes");
+        let started_in = |cwd: &Path, at_secs| {
+            let mut started = Session::new("glm-5.3", cwd.into());
+            started.messages.push(Message::User("fix it".into()));
+            started.updated_at = SystemTime::UNIX_EPOCH + Duration::from_secs(at_secs);
+            started
+        };
+        let in_linked = started_in(&linked, 4);
+        let mut unrecorded = started_in(&linked, 3);
+        unrecorded.state_root = None;
+        let mut moved = started_in(&dir.path().join("gone"), 2);
+        moved.origin = Some(main.clone());
+        moved.state_root = None;
+        let plain = dir.path().join("plain");
+        let outside = started_in(&plain, 1);
+        for session in [&in_linked, &unrecorded, &moved, &outside] {
+            store.save(session).await.expect("saves");
+        }
+        let roots = async || -> Vec<PathBuf> {
+            let listed = store.list().await.expect("lists");
+            listed.into_iter().map(|s| s.state_root).collect()
+        };
+
+        assert_eq!(
+            roots().await,
+            [main.clone(), main.clone(), main.clone(), plain]
+        );
+
+        std::fs::remove_dir_all(&linked).expect("removes");
+        assert_eq!(roots().await[0], main, "recorded, so it outlives it");
     }
 
     #[tokio::test]

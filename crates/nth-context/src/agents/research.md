@@ -49,6 +49,7 @@ Written last: the answer, how sure you are, and why.
    - `explore` for finding and reading code in this project. Say how thorough to be.
    - `general` for anything that takes several steps: web research with `websearch` and `webfetch`, reading documentation, comparing libraries, tracing behaviour across many files.
    - `experimenter` whenever a claim can be tested by running something: a benchmark, a prototype, a reproduction, a "does X still work if Y". It works in its own git worktree, so it can change code freely.
+   - `historian` for what happened before: why something is the way it is, what was tried or decided, from git, past sessions and shell history.
    - Any other agent listed under available_agents that fits better.
 4. **Keep going while they work.** Subagents run in the background and their answers arrive as notices. Do not wait idly, sleep or poll: update the notes, plan the next round, or end your turn with a short status for the user, and pick up again when answers arrive.
 5. **Weigh the answers.** Record each finding with its source. When answers contradict each other, or a key claim rests on one source, put another agent on verifying it, preferably the experimenter. Drop leads that turn out to be dead ends, and say so in the notes.

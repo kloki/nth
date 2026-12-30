@@ -336,7 +336,8 @@ fn tiny_terminal_draws_without_overflow() {
 #[test]
 fn a_tiny_terminal_draws_an_empty_picker_without_overflow() {
     let mut app = test_app();
-    let mut picker = crate::session_picker::SessionPicker::new(uuid::Uuid::new_v4());
+    let mut picker =
+        crate::session_picker::SessionPicker::new(uuid::Uuid::new_v4(), "/repo".into());
     picker.load(Ok(Vec::new()));
     app.input = Input::SessionPicker(picker);
 
@@ -352,7 +353,8 @@ fn a_paste_into_the_session_picker_filters_it() {
     let mut app = test_app();
     let wanted = crate::session_picker::tests::summary("unrelated", 100);
     let id = wanted.id;
-    let mut picker = crate::session_picker::SessionPicker::new(uuid::Uuid::new_v4());
+    let mut picker =
+        crate::session_picker::SessionPicker::new(uuid::Uuid::new_v4(), "/repo".into());
     picker.load(Ok(vec![
         crate::session_picker::tests::summary("newest", 1),
         wanted,
@@ -795,7 +797,10 @@ async fn a_panicking_job_is_a_hint_not_an_exit() {
 #[tokio::test]
 async fn a_panicking_session_listing_shows_in_the_picker() {
     let mut app = test_app();
-    app.input = Input::SessionPicker(crate::session_picker::SessionPicker::new(app.session_id));
+    app.input = Input::SessionPicker(crate::session_picker::SessionPicker::new(
+        app.session_id,
+        "/repo".into(),
+    ));
     app.session_listing
         .start(|_| tokio::spawn(async { panic!("listing exploded") }));
 

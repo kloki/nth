@@ -188,6 +188,9 @@ pub struct App {
     /// The current session's id, kept here because the session itself is
     /// in the turn task while a turn runs.
     session_id: uuid::Uuid,
+    /// The session's `Session::state_root`, kept here since the session is
+    /// in the turn task while one runs. A move into a worktree keeps it.
+    state_root: PathBuf,
     title_fallback: Option<String>,
     pending_name: Option<String>,
     curios: crate::curios::CuriosTab,
@@ -539,6 +542,7 @@ impl App {
         let notifier = Notifier::off();
         let plan_path = session.plan_path();
         let work_dir = session.work_dir();
+        let state_root = session.state_root();
         let mut chat = Chat::replay(session.cwd.clone(), &session.messages);
         chat.warn(&session.context().warnings);
         let mut app = Self {
@@ -574,7 +578,8 @@ impl App {
             session_id: session.id,
             title_fallback: session.title(),
             pending_name: None,
-            curios: crate::curios::CuriosTab::new(session.state_root()),
+            curios: crate::curios::CuriosTab::new(state_root.clone()),
+            state_root,
             hero_since: Instant::now(),
             flash: None,
             pointer: None,
@@ -1357,6 +1362,7 @@ impl App {
         self.search_jump = None;
         self.session_since = session.created_at;
         self.session_id = session.id;
+        self.state_root = session.state_root();
         self.title_fallback = session.title();
         self.pending_name = None;
         self.session = Some(session);

@@ -1,6 +1,6 @@
 //! Agents: the subagents the model delegates to with the task tool
-//! (opencode's built-in `general` and `explore`, nth's `clerk` and
-//! `experimenter`) and the
+//! (opencode's built-in `general` and `explore`, nth's `clerk`,
+//! `experimenter` and `historian`) and the
 //! primary agents you run a session as in place of plan or act (nth's
 //! `research`), nth's `review` in both roles, plus one
 //! markdown file per agent of your own, read where Claude Code and opencode
@@ -26,6 +26,8 @@ const EXPLORE: &str = include_str!("explore.md");
 const CLERK: &str = include_str!("clerk.md");
 /// The experimenter's prompt, nth's own.
 const EXPERIMENTER: &str = include_str!("experimenter.md");
+/// The historian's prompt, nth's own.
+const HISTORIAN: &str = include_str!("historian.md");
 /// The research agent's prompt, nth's own.
 const RESEARCH: &str = include_str!("research.md");
 /// The review agent's prompt, nth's own.
@@ -34,6 +36,7 @@ const REVIEW: &str = include_str!("review.md");
 const GENERAL_DESCRIPTION: &str = "General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel.";
 const EXPLORE_DESCRIPTION: &str = "Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. \"src/components/**/*.tsx\"), search code for keywords (eg. \"API endpoints\"), or answer questions about the codebase (eg. \"how do API endpoints work?\"). When calling this agent, specify the desired thoroughness level: \"quick\" for basic searches, \"medium\" for moderate exploration, or \"very thorough\" for comprehensive analysis across multiple locations and naming conventions.";
 const EXPERIMENTER_DESCRIPTION: &str = "Settles a question by running something: a benchmark, a prototype, a reproduction, a check that a change still works. It works in a git worktree of its own, so it may change code freely, and reports the branch, the commands and the results in numbers. Give it the hypothesis and what result would settle it.";
+const HISTORIAN_DESCRIPTION: &str = "Read-only agent that digs through a project's past: git history and pull requests, saved sessions of nth, Claude Code, Codex and opencode, the project's notes, and shell history. Use this to learn why something is the way it is, what was tried or decided before, what was worked on recently, or which commands are used here. Use explore instead for how the code works now. Give it the question, the names or paths involved, and any time range.";
 const RESEARCH_DESCRIPTION: &str = "Long-running research: splits a question across subagents, has the experimenter test claims, and keeps its findings in a notes file shown in a tab.";
 const REVIEW_DESCRIPTION: &str = "Reviews code changes for actionable defects, with evidence and severity. By default reviews staged, unstaged and untracked changes without modifying files.";
 const CLERK_DESCRIPTION: &str = "Cheap, fast agent for small one-off tasks with a clear result: writing a commit message, a pull request title or description, summarising a diff or a file, a quick lookup. Give it everything it needs in the prompt. Use general instead for anything that takes several steps or judgement.";
@@ -55,6 +58,9 @@ const EXPERIMENTER_TOOLS: [&str; 12] = [
 ];
 /// What opencode's explore may do, in nth's tool names.
 const EXPLORE_TOOLS: [&str; 6] = ["read", "glob", "grep", "bash", "webfetch", "websearch"];
+/// What the historian may do: look, with bash for git and the session
+/// stores.
+const HISTORIAN_TOOLS: [&str; 4] = ["read", "glob", "grep", "bash"];
 const REVIEW_TOOLS: [&str; 11] = [
     "read",
     "glob",
@@ -270,7 +276,7 @@ pub(crate) fn discover(cwd: &Path, paths: &Paths, warnings: &mut Vec<String>) ->
     agents
 }
 
-fn builtin() -> [Agent; 6] {
+fn builtin() -> [Agent; 7] {
     [
         Agent {
             name: "general".into(),
@@ -320,6 +326,20 @@ fn builtin() -> [Agent; 6] {
             description: Some(EXPERIMENTER_DESCRIPTION.into()),
             prompt: Some(EXPERIMENTER.trim().into()),
             tools: Some(EXPERIMENTER_TOOLS.iter().map(|t| t.to_string()).collect()),
+            denied: Vec::new(),
+            model: None,
+            clerk: false,
+            hidden: false,
+            path: None,
+            source: Source::Builtin,
+            root: None,
+        },
+        Agent {
+            name: "historian".into(),
+            mode: Mode::Subagent,
+            description: Some(HISTORIAN_DESCRIPTION.into()),
+            prompt: Some(HISTORIAN.trim().into()),
+            tools: Some(HISTORIAN_TOOLS.iter().map(|t| t.to_string()).collect()),
             denied: Vec::new(),
             model: None,
             clerk: false,
@@ -606,6 +626,7 @@ mod tests {
                 "experimenter",
                 "explore",
                 "general",
+                "historian",
                 "research",
                 "review"
             ]
@@ -636,6 +657,20 @@ mod tests {
                 .names("enter_worktree"),
             "allowed by having no list, not named"
         );
+        let historian = agents.subagent("historian").expect("historian");
+        assert_eq!(agents.primary("historian"), None, "only delegated to");
+        assert!(
+            historian
+                .prompt
+                .as_deref()
+                .is_some_and(|p| p.contains("You are strictly read-only."))
+        );
+        for tool in HISTORIAN_TOOLS {
+            assert!(historian.allows(tool), "{tool}");
+        }
+        for tool in ["write", "edit", "apply_patch", "task", "enter_worktree"] {
+            assert!(!historian.allows(tool), "{tool}");
+        }
         let research = agents.primary("research").expect("research");
         assert_eq!(agents.subagent("research"), None, "only run as");
         assert!(
@@ -900,6 +935,7 @@ mod tests {
                 "clerk",
                 "experimenter",
                 "general",
+                "historian",
                 "research",
                 "review",
                 "secret"
@@ -938,7 +974,14 @@ mod tests {
         let subagents: Vec<_> = agents.subagents().map(|a| a.name.as_str()).collect();
         assert_eq!(
             subagents,
-            ["both", "clerk", "experimenter", "explore", "general"]
+            [
+                "both",
+                "clerk",
+                "experimenter",
+                "explore",
+                "general",
+                "historian"
+            ]
         );
         assert_eq!(agents.subagent("review"), None);
         assert!(
