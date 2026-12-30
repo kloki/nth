@@ -23,6 +23,7 @@ impl App {
         match action {
             Action::SelectNext => picker.next(),
             Action::SelectPrev => picker.prev(),
+            Action::NextTab => picker.toggle_repo(),
             Action::Insert(c) => picker.insert(c),
             Action::Backspace => picker.backspace(),
             Action::Submit => self.choose_session(),
@@ -38,7 +39,7 @@ impl App {
     /// turn may have saved one.
     pub(super) fn open_session_picker(&mut self) {
         self.completion = None;
-        let mut picker = SessionPicker::new(self.session_id);
+        let mut picker = SessionPicker::new(self.session_id, self.state_root.clone());
         match &self.store {
             Some(store) if !self.session_listing.is_running() => {
                 let store = store.clone();
@@ -137,6 +138,7 @@ impl App {
         self.context = session.context().clone();
         self.session_since = session.created_at;
         self.session_id = session.id;
+        self.state_root = session.state_root();
         self.title_fallback = session.title();
         self.pending_name = None;
         // The session's model and effort are its mode's or its agent's now;
@@ -567,6 +569,95 @@ mod tests {
         app.apply_config(config);
         assert!(app.settings.thinking, "a changed [chat] starts over");
         assert!(!app.settings.tool_output);
+    }
+
+    #[tokio::test]
+    async fn tab_lists_only_this_repositorys_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path().join("sessions"));
+        let repo = dir.path().join("repo");
+        let inside = repo.join("crates");
+        std::fs::create_dir_all(repo.join(".git")).expect("creates");
+        std::fs::create_dir_all(&inside).expect("creates");
+        for (title, cwd) in [("ours", &repo), ("theirs", &dir.path().join("other"))] {
+            let mut saved = Session::new("kimi", cwd.clone());
+            saved.messages.push(Message::User(title.into()));
+            store.save(&saved).await.expect("saves");
+        }
+        let mut app = App::new(AppConfig {
+            store: Some(store),
+            ..AppConfig::test(
+                Session::new("glm", inside),
+                Arc::new(crate::app::tests::Scripted::idle()),
+            )
+        });
+        let mode = app.selection.mode;
+
+        app.open_session_picker();
+        let sessions = app.session_listing.join().await.expect("lists");
+        app.sessions_listed(sessions);
+        // The narrowest terminal both hints are promised to fit.
+        let all = crate::app::tests::rows_of(&mut app, 80).join("\n");
+        for part in ["resume session", "· tab repo ·", "· esc", "2/2", "theirs"] {
+            assert!(all.contains(part), "{part}: {all}");
+        }
+
+        app.apply(Action::NextTab);
+        let scoped = crate::app::tests::rows_of(&mut app, 80).join("\n");
+        for part in ["resume · this repo", "· tab all ·", "· esc", "1/1", "ours"] {
+            assert!(scoped.contains(part), "{part}: {scoped}");
+        }
+        assert!(!scoped.contains("theirs"), "{scoped}");
+        assert_eq!(app.selection.mode, mode, "tab is the picker's");
+
+        app.apply(Action::Interrupt);
+        app.open_session_picker();
+        let sessions = app.session_listing.join().await.expect("lists");
+        app.sessions_listed(sessions);
+        let again = crate::app::tests::rows_of(&mut app, 80).join("\n");
+        assert!(again.contains("theirs"), "opens unscoped: {again}");
+    }
+
+    #[tokio::test]
+    async fn the_repo_scope_survives_a_deleted_worktree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path().join("sessions"));
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).expect("creates");
+        // Outside the main checkout, so the path no longer leads to it.
+        let mut gone = Session::new("kimi", dir.path().join("gone"));
+        gone.state_root = Some(repo.clone());
+        gone.messages.push(Message::User("in the worktree".into()));
+        let mut other = Session::new("kimi", repo.clone());
+        other.messages.push(Message::User("in the repo".into()));
+        for session in [&gone, &other] {
+            store.save(session).await.expect("saves");
+        }
+        let mut app = App::new(AppConfig {
+            store: Some(store.clone()),
+            ..test_config()
+        });
+        app.resume(store.load(gone.id).await.expect("loads"));
+
+        app.open_session_picker();
+        let sessions = app.session_listing.join().await.expect("lists");
+        app.sessions_listed(sessions);
+        app.apply(Action::NextTab);
+        let scoped = crate::app::tests::rows_of(&mut app, 80).join("\n");
+        for part in [
+            "resume · this repo",
+            "2/2",
+            "in the worktree",
+            "in the repo",
+        ] {
+            assert!(scoped.contains(part), "{part}: {scoped}");
+        }
+
+        app.apply(Action::Interrupt);
+        app.start_fresh_session();
+        let fresh = app.session.as_ref().expect("idle").state_root();
+        assert_ne!(fresh, repo);
+        assert_eq!(app.state_root, fresh, "/clear takes the new session's");
     }
 
     #[test]

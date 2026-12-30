@@ -16,7 +16,7 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{SessionPicker, State, age, haystack};
+use super::{SessionPicker, State, age, haystack, in_scope};
 use crate::{
     fuzzy::{self, Filter, query_row},
     status,
@@ -24,7 +24,10 @@ use crate::{
 };
 
 const TITLE: &str = "resume session";
-const KEYS: &str = "filter by title, place or id · ↑↓ session · enter · esc";
+const KEYS: &str = "filter by title, place, id · tab repo · ↑↓ · enter · esc";
+/// The title and keys while only this repository's sessions are listed.
+const REPO_TITLE: &str = "resume · this repo";
+const REPO_KEYS: &str = "filter by title, place, id · tab all · ↑↓ · enter · esc";
 
 /// The picker's bar and title; see `theme::panel_title`.
 const ACCENT: Color = Color::Magenta;
@@ -33,12 +36,17 @@ const AGE_WIDTH: usize = 4;
 
 pub fn draw(frame: &mut Frame, area: Rect, picker: &SessionPicker) {
     let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-    frame.render_widget(Paragraph::new(panel_title(TITLE, ACCENT)), header);
+    let (title, keys) = if picker.repo_only {
+        (REPO_TITLE, REPO_KEYS)
+    } else {
+        (TITLE, KEYS)
+    };
+    frame.render_widget(Paragraph::new(panel_title(title, ACCENT)), header);
     // Dropped rather than drawn over the title when the row is too narrow.
     let room = usize::from(header.width);
-    if room > BAR.chars().count() + TITLE.len() + KEYS.chars().count() + 2 {
+    if room > BAR.chars().count() + title.chars().count() + keys.chars().count() + 2 {
         frame.render_widget(
-            Paragraph::new(Span::styled(KEYS, dim())).alignment(Alignment::Right),
+            Paragraph::new(Span::styled(keys, dim())).alignment(Alignment::Right),
             header,
         );
     }
@@ -68,7 +76,10 @@ pub fn draw(frame: &mut Frame, area: Rect, picker: &SessionPicker) {
                 ACCENT,
                 filter.query(),
                 shown.len(),
-                sessions.len(),
+                sessions
+                    .iter()
+                    .filter(|s| in_scope(s, &picker.root, picker.repo_only))
+                    .count(),
             );
             let lines = rows(
                 picker,
@@ -119,6 +130,8 @@ fn rows<'a>(
     if shown.is_empty() {
         let message = if sessions.is_empty() && filter.is_empty() {
             "  no saved sessions yet"
+        } else if picker.repo_only && filter.is_empty() {
+            "  no saved sessions in this repo"
         } else {
             "  no matches"
         };
@@ -220,10 +233,13 @@ fn hit(style: Style) -> Style {
 mod tests {
     use uuid::Uuid;
 
-    use super::{super::tests::summary, *};
+    use super::{
+        super::tests::{elsewhere, summary},
+        *,
+    };
 
     fn loading(sessions: Result<Vec<Summary>, String>) -> SessionPicker {
-        let mut picker = SessionPicker::new(Uuid::new_v4());
+        let mut picker = SessionPicker::new(Uuid::new_v4(), "/repo".into());
         picker.load(sessions);
         picker
     }
@@ -272,6 +288,19 @@ mod tests {
         let mut picker = loading(Ok(vec![summary("fix the parser", 1)]));
         picker.insert('z');
         assert_eq!(drawn(&picker), ["▎   no matches"]);
+    }
+
+    #[test]
+    fn a_repo_without_sessions_says_so() {
+        let mut picker = loading(Ok(vec![elsewhere(summary("theirs", 1))]));
+        picker.toggle_repo();
+        assert_eq!(drawn(&picker), ["▎   no saved sessions in this repo"]);
+        picker.insert('t');
+        assert_eq!(drawn(&picker), ["▎   no matches"]);
+
+        let mut picker = loading(Ok(Vec::new()));
+        picker.toggle_repo();
+        assert_eq!(drawn(&picker), ["▎   no saved sessions yet"]);
     }
 
     #[test]
@@ -325,7 +354,7 @@ mod tests {
         second.renamed = true;
         let mut third = summary("active named", 200);
         third.renamed = true;
-        let mut picker = SessionPicker::new(third.id);
+        let mut picker = SessionPicker::new(third.id, "/repo".into());
         picker.load(Ok(vec![first, second, third]));
         let lines = drawn(&picker);
         assert!(lines[0].contains("  new title"), "{:?}", lines);
@@ -413,7 +442,7 @@ mod tests {
     fn narrow_rows_clip_titles_without_losing_marks_or_panicking() {
         let mut named = summary("a long title", 1);
         named.renamed = true;
-        let mut picker = SessionPicker::new(named.id);
+        let mut picker = SessionPicker::new(named.id, "/repo".into());
         picker.load(Ok(vec![named]));
         let State::Ready {
             sessions,
@@ -455,7 +484,7 @@ mod tests {
         let mut named = summary("界面 title", 1);
         named.renamed = true;
         named.cwd = format!("/資料/{}", "long".repeat(30)).into();
-        let mut picker = SessionPicker::new(named.id);
+        let mut picker = SessionPicker::new(named.id, "/repo".into());
         picker.load(Ok(vec![named]));
         for c in "界資料".chars() {
             picker.insert(c);
@@ -512,7 +541,7 @@ mod tests {
         let mut named = summary("e\u{301}x", 1);
         named.renamed = true;
         named.cwd = "/o\u{308}z".into();
-        let mut picker = SessionPicker::new(named.id);
+        let mut picker = SessionPicker::new(named.id, "/repo".into());
         picker.load(Ok(vec![named]));
         for c in "xz".chars() {
             picker.insert(c);
