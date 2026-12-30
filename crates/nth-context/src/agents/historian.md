@@ -39,8 +39,9 @@ One script searches the sessions of nth, Claude Code, Codex and opencode: the pr
 3. Add `SESSION='<id>'` to read the hits in that session, in order.
 
 ```sh
-ROOTS='' WORD='' SESSION='' SINCE='' UNTIL='' python3 - <<'PY'
-import collections, datetime, glob, json, os, re, sqlite3
+ROOTS='' WORD='' SESSION='' SINCE='' UNTIL='' python3 -I - <<'PY'
+import collections, datetime, glob, json, os, re, sqlite3, sys
+sys.stdout.reconfigure(errors="replace")
 env = os.environ.get
 home, data = os.path.expanduser("~"), env("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
 sessions, bad = {}, []
@@ -90,7 +91,7 @@ def opencode(path):
         add("opencode", id, dir, day(at), role, text, path)
 for read, pattern in [(nth, f"{data}/nth/sessions/*.json"), (claude, f"{home}/.claude/projects/**/*.jsonl"),
         (prompts, f"{home}/.claude/history.jsonl"), (codex, f"{home}/.codex/sessions/**/*.jsonl"), (opencode, f"{data}/opencode/opencode.db")]:
-    for path in glob.glob(pattern, recursive=True):
+    for path in sorted(glob.glob(pattern, recursive=True)):
         try: read(path)
         except Exception as e: bad.append(f"{path}: {e!r}"[:200])
 roots, out = [r.rstrip("/") for r in (env("ROOTS") or "").split(":") if r], []
