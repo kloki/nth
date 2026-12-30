@@ -1,3 +1,4 @@
 /target
 /refs/
 *.snap.new
+/result
